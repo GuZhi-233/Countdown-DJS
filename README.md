@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/images/release_header_5.0.0_dark.png" alt="倒计时·DJS V5 Preview" width="100%">
+  <img src="docs/images/hero_header.jpg" alt="倒计时·DJS" width="100%">
 </p>
 
 <p align="center">
