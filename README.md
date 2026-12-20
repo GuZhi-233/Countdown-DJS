@@ -111,6 +111,10 @@
 - 皮肤与布局编辑器支持元素增删、画布拖拽、网格吸附、参考线与方向键微调，右侧属性分为字体、颜色、背景、通用、特效、布局六个标签页；可编辑项目名称、倒计时、静态文字、诗语轻扬、提示、天气挂件、番茄钟表盘、自定义文字 / 图片与装饰图形。
 - 皮肤库支持导出 `.djs-skin.json`，可内嵌图片资源；插件提供的只读预设可以另存为我的皮肤。
 
+<p align="center">
+  <img src="docs/images/wallpaper_picker_dark.png" alt="壁纸选择器" width="72%">
+</p>
+
 <img src="docs/images/editor_dark.png" alt="布局编辑器" width="100%">
 
 <h3><img src="docs/icons/maximize.svg" width="20" height="20" align="absmiddle"> 全屏与考试模式</h3>
@@ -119,6 +123,10 @@
 - 全屏布局按背景类型分别保存，切换背景时恢复各自的位置；全屏内可以直接选中元素、拖动、缩放、调整透明度和显隐。
 - 支持翻页时钟与登机牌样式的全屏信息布局；天空全屏左下角会绘制登机牌卡片，显示项目名、倒计时与每 10 秒随机切换的诗词。
 - 考试模式可以设置考试名称、总时长（分钟 / 小时）、提示文字、是否启用翻页动画、翻页时钟主题（深色 / 浅色）与背景色；进入后全屏显示倒计时，支持暂停 / 继续，退出需要确认。
+
+<p align="center">
+  <img src="docs/images/exam_mode_dark.png" alt="考试模式设置" width="42%">
+</p>
 
 <img src="docs/images/fullscreen_tide.png" alt="全屏潮汐布局" width="100%">
 
@@ -146,6 +154,10 @@
 - 内置 8 种提示音：闹钟（渐响）、叮叮（双频）、嘟——（长音）、海浪潮汐、钢琴、电子合成、哔哔哔（急促）、风铃（柔和），响度已统一调低；可在项目编辑中关闭结束提示音。
 - 自定义提示音支持 WAV / MP3 / OGG / FLAC，编辑器可以绘制波形或拖动时间轴选择片段，使用 15 / 20 / 23 秒快捷时长、调整音量并试听，保存后只播放所选片段与音量。
 
+<p align="center">
+  <img src="docs/images/sound_editor_dark.png" alt="自定义提示音编辑器" width="62%">
+</p>
+
 <h3><img src="docs/icons/shield.svg" width="20" height="20" align="absmiddle"> 插件系统与安全中心</h3>
 
 - CAC 插件系统 1.5 支持动态背景、桌面挂件、设置页、卡片插槽、事件钩子、透明互动挂件、界面接管、整窗渲染管线与公开服务。
@@ -171,6 +183,10 @@
 - 官网不可用时进入维护状态：检查更新与登录按钮锁定并显示小锁，账号状态显示“官网维护中”，问题反馈改为打开帮助中心的“致谢与贡献”；官网恢复后重新打开设置中心即可解除锁定。
 - 官网网页端还提供反馈中心、漏洞追踪器与插件市场，插件市场展示已审核插件的版本、兼容性与开发者下载页；主程序侧仍通过 `plugins` 目录安装插件。
 - 登录令牌在 Windows 上使用 DPAPI 加密存储，非 Windows 平台优先使用系统密钥环；不提供配置云同步，配置只保存在本机。
+
+<p align="center">
+  <img src="docs/images/official_login_dark.png" alt="登录官网账号" width="42%">
+</p>
 
 <h3><img src="docs/icons/phone.svg" width="20" height="20" align="absmiddle"> 教室远程控制（附属仓库）</h3>
 
