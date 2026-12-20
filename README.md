@@ -11,7 +11,7 @@
 
 # 倒计时 · DJS
 
-上课前 2 分钟，桌面上的悬浮窗会展开提醒；下课时间到，按项目设置播放提示音。每个倒计时项目是一张独立悬浮窗，位置、大小、字体和背景分别保存。当前版本 <span style="color:#1F883D"><b>5.0.0</b></span>（V5 Preview），运行在 <span style="color:#1F883D">Windows 10 / 11 x64</span>。
+时间到，按项目设置播放提示音。每个倒计时项目是一张独立悬浮窗，位置、大小、字体和背景分别保存。当前版本 <span style="color:#1F883D"><b>5.0.0</b></span>（V5 Preview），运行在 <span style="color:#1F883D">Windows 10 / 11 x64</span>。
 
 > ZX 插件、Windows / Android 远控控制台放在附属仓库：
 > **[Countdown-DJS-Addons](https://github.com/GuZhi-233/Countdown-DJS-Addons)**  
