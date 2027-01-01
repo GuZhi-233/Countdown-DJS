@@ -82,7 +82,7 @@ except ImportError:
     QSvgRenderer = None
     HAS_QT_SVG = False
 from PyQt6.QtGui import (QColor, QFont, QPainter, QPainterPath, QPainterPathStroker, QPixmap, QImage,
-                         QIcon, QAction, QPen, QBrush, QPalette, QLinearGradient, QRadialGradient,
+                         QIcon, QAction, QPen, QBrush, QPalette, QLinearGradient, QRadialGradient, QConicalGradient,
                          QFontDatabase, QMovie, QFontMetrics, QFontMetricsF, QTextLayout, QTextOption,
                          QTextCursor, QCursor, QTextCharFormat, QTransform, QPolygonF, QGuiApplication,
                          QPixmapCache, QWindow, QRegion, QKeySequence, QShortcut)
@@ -104,10 +104,10 @@ from PyQt6.QtWidgets import (QApplication, QWidget, QLabel, QPushButton,
 try:
     from PyQt6.QtOpenGL import (QOpenGLWindow, QOpenGLShaderProgram, QOpenGLShader,
                                  QOpenGLBuffer, QOpenGLVertexArrayObject, QOpenGLFramebufferObject,
-                                 QOpenGLFunctions_4_1_Core, QOpenGLFunctions_2_1,
+                                 QOpenGLTexture, QOpenGLFunctions_4_1_Core, QOpenGLFunctions_2_1,
                                  QOpenGLVersionFunctionsFactory, QOpenGLVersionProfile)
     from PyQt6.QtOpenGLWidgets import QOpenGLWidget
-    from PyQt6.QtGui import QSurfaceFormat, QOpenGLContext, QOffscreenSurface
+    from PyQt6.QtGui import QSurfaceFormat, QOpenGLContext, QOffscreenSurface, QMatrix4x4, QVector3D
     HAS_OPENGL = True
     HAS_OPENGL_41 = True
     HAS_OPENGL_21 = True
@@ -1267,16 +1267,46 @@ def debug_print(*args, **kwargs):
         except Exception:
             pass
 
+_APP_EVENT_LOOP_ACTIVE = False
+_CRASH_HANDLER_ACTIVE = False
+
+
 def global_excepthook(exc_type, exc_value, exc_traceback):
+    global _CRASH_HANDLER_ACTIVE
     tb_text = "".join(traceback.format_exception(exc_type, exc_value, exc_traceback))
-    with open("crash.log", "w", encoding="utf-8") as f:
-        f.write(tb_text)
-    traceback.print_exception(exc_type, exc_value, exc_traceback)
-    debug_print("全局异常已捕获，详情请查看 crash.log")
+    summary = f"{getattr(exc_type, '__name__', str(exc_type))}: {exc_value}"
+    crash_path = os.path.abspath("crash.log")
     try:
-        show_crash_dialog(tb_text)
+        with open(crash_path, "w", encoding="utf-8") as f:
+            f.write(tb_text)
+    except Exception:
+        try:
+            crash_path = os.path.join(resource_path("data"), "crash.log")
+            os.makedirs(os.path.dirname(crash_path), exist_ok=True)
+            with open(crash_path, "w", encoding="utf-8") as f:
+                f.write(tb_text)
+        except Exception:
+            pass
+    traceback.print_exception(exc_type, exc_value, exc_traceback)
+    try:
+        log_message(f"未捕获异常: {summary}\n{tb_text}", "ERROR")
     except Exception:
         pass
+    debug_print("全局异常已捕获，详情请查看 crash.log")
+    if _PLUGIN_HOST_FLAG in sys.argv:
+        return
+    if _CRASH_HANDLER_ACTIVE:
+        return
+    _CRASH_HANDLER_ACTIVE = True
+    try:
+        if not _APP_EVENT_LOOP_ACTIVE:
+            show_fatal_crash_window(tb_text, summary, crash_path)
+        else:
+            show_crash_dialog(tb_text)
+    except Exception:
+        pass
+    finally:
+        _CRASH_HANDLER_ACTIVE = False
 
 def show_crash_dialog(tb_text):
     app = QApplication.instance()
@@ -3597,6 +3627,109 @@ WEATHER_CODE_MAP = {
     95: "雷暴", 96: "冰雹雷暴", 99: "大冰雹雷暴"
 }
 
+_QW_COMPASS_CN = {
+    "n": "北风", "nne": "东北偏北风", "ne": "东北风", "ene": "东北偏东风",
+    "e": "东风", "ese": "东南偏东风", "se": "东南风", "sse": "东南偏南风",
+    "s": "南风", "ssw": "西南偏南风", "sw": "西南风", "wsw": "西南偏西风",
+    "w": "西风", "wnw": "西北偏西风", "nw": "西北风", "nnw": "西北偏北风",
+    "none": "无持续风向", "vrb": "风向不定",
+}
+
+
+def _qw_value(obj, default=None):
+    if isinstance(obj, dict):
+        value = obj.get("value")
+        return default if value is None else value
+    return default if obj is None else obj
+
+
+def _qw_temp(obj, default="?"):
+    value = _qw_value(obj)
+    if value is None:
+        return default
+    try:
+        return str(int(round(float(value))))
+    except Exception:
+        return default
+
+
+def _qw_num_text(obj, default=""):
+    value = _qw_value(obj)
+    if value is None:
+        return default
+    try:
+        number = float(value)
+    except Exception:
+        return str(value)
+    if abs(number - round(number)) < 0.05:
+        return str(int(round(number)))
+    return ("%.1f" % number).rstrip("0").rstrip(".")
+
+
+def _qw_percent(value, default=""):
+    if value is None:
+        return default
+    try:
+        number = float(value)
+    except Exception:
+        return str(value)
+    return str(int(round(max(0.0, min(100.0, number * 100.0)))))
+
+
+def _qw_visibility_km(obj, default=""):
+    value = _qw_value(obj)
+    if value is None:
+        return default
+    try:
+        km = float(value) / 1000.0
+    except Exception:
+        return str(value)
+    if km >= 10.0:
+        return str(int(round(km)))
+    return ("%.1f" % km).rstrip("0").rstrip(".")
+
+
+def _qw_wind_text(wind):
+    if not isinstance(wind, dict):
+        return ""
+    direction = wind.get("direction") or {}
+    compass = str(direction.get("compass") or "").lower()
+    name = _QW_COMPASS_CN.get(compass, compass.upper() if compass else "")
+    scale = wind.get("scale")
+    scale_text = ""
+    if scale is not None:
+        try:
+            scale_text = f"{int(round(float(scale)))}级"
+        except Exception:
+            scale_text = str(scale)
+    return " ".join(part for part in (name, scale_text) if part)
+
+
+def _qw_hour_from_time(time_text):
+    match = re.search(r"T(\d{1,2}):", str(time_text or ""))
+    if match:
+        try:
+            return int(match.group(1))
+        except Exception:
+            return None
+    return None
+
+
+def _qw_is_night_time(time_text=None):
+    hour = _qw_hour_from_time(time_text)
+    if hour is None:
+        hour = datetime.now().hour
+    return hour < 6 or hour >= 19
+
+
+def _qw_icon_code(condition_code, time_text=None):
+    code = _wx_code_int(condition_code)
+    if code is None:
+        return str(condition_code or "")
+    if 100 <= code <= 104 and _qw_is_night_time(time_text):
+        return str(code + 50)
+    return str(code)
+
 
 def _weather_ring_color(text, is_day=True):
     """根据天气文字返回圆形挂件的主色"""
@@ -4563,63 +4696,75 @@ class WeatherForecastDialog(QDialog):
         threading.Thread(target=fetch, daemon=True).start()
 
     def _fetch_qweather_forecast(self):
-        key = self.qw_key
+        key = (self.qw_key or "").strip()
         host = (self.qw_host or "").strip().rstrip("/")
         if not key or not host:
             QTimer.singleShot(0, lambda: self.label_title.setText("未配置和风天气 API Key/Host"))
             return
         if not host.startswith("http"):
             host = "https://" + host
-        coord = f"{self.lon:.2f},{self.lat:.2f}"
-        headers = {"User-Agent": "CountdownDesktop/1.0"}
-        now_resp = requests.get(f"{host}/v7/weather/now", params={"location": coord, "key": key, "lang": "zh"}, timeout=10, headers=headers)
-        now_data = now_resp.json()
-        if str(now_data.get("code", "")) == "200" and now_data.get("now"):
-            n = now_data["now"]
+        lat_txt = f"{self.lat:.2f}"
+        lon_txt = f"{self.lon:.2f}"
+        headers = {"User-Agent": "CountdownDesktop/1.0", "X-QW-Api-Key": key}
+        common = {"lang": "zh", "localTime": "true"}
+        now_resp = requests.get(f"{host}/weather/v1/current/{lat_txt}/{lon_txt}", params=common, timeout=10, headers=headers)
+        now_data = now_resp.json() if now_resp.status_code == 200 else {}
+        if now_resp.status_code == 200 and now_data.get("condition"):
+            cond = now_data.get("condition") or {}
+            wind = now_data.get("wind") or {}
             self.current_data = {
-                "temp": n.get("temp", "?"),
-                "feelsLike": n.get("feelsLike", ""),
-                "text": n.get("text", ""),
-                "icon": n.get("icon", ""),
-                "wind": f"{n.get('windDir', '')} {n.get('windScale', '')}级",
-                "humidity": n.get("humidity", ""),
-                "pressure": n.get("pressure", ""),
-                "vis": n.get("vis", ""),
-                "cloud": n.get("cloud", ""),
-                "dew": n.get("dew", ""),
-                "obsTime": n.get("obsTime", ""),
+                "temp": _qw_temp(now_data.get("temperature")),
+                "feelsLike": _qw_temp(now_data.get("feelsLike"), ""),
+                "text": cond.get("text", ""),
+                "icon": _qw_icon_code(cond.get("code", ""), now_data.get("validTime", "")),
+                "wind": _qw_wind_text(wind),
+                "humidity": _qw_percent(now_data.get("humidity")),
+                "pressure": _qw_num_text(now_data.get("pressure")),
+                "vis": _qw_visibility_km(now_data.get("visibility")),
+                "cloud": _qw_percent(now_data.get("cloudCover")),
+                "dew": _qw_temp(now_data.get("dewPoint"), ""),
+                "obsTime": now_data.get("validTime", ""),
             }
-        h_resp = requests.get(f"{host}/v7/weather/24h", params={"location": coord, "key": key, "lang": "zh"}, timeout=10, headers=headers)
-        h_data = h_resp.json()
-        if str(h_data.get("code", "")) == "200" and h_data.get("hourly"):
+        h_resp = requests.get(f"{host}/weather/v1/hourly/{lat_txt}/{lon_txt}", params={**common, "hours": 24}, timeout=10, headers=headers)
+        h_data = h_resp.json() if h_resp.status_code == 200 else {}
+        if h_resp.status_code == 200 and h_data.get("hours"):
             self.hourly_data = []
-            for h in h_data["hourly"][:24]:
+            for h in h_data["hours"][:24]:
+                cond = h.get("condition") or {}
+                precip = h.get("precipitation") or {}
+                ft = h.get("forecastTime", "")
                 self.hourly_data.append({
-                    "time": h.get("fxTime", "")[:16],
-                    "temp": h.get("temp", "?"),
-                    "text": h.get("text", ""),
-                    "icon": h.get("icon", ""),
-                    "wind": f"{h.get('windDir', '')} {h.get('windScale', '')}级",
-                    "pop": h.get("pop", ""),
-                    "humidity": h.get("humidity", ""),
-                    "precip": h.get("precip", ""),
+                    "time": ft[:16],
+                    "temp": _qw_temp(h.get("temperature")),
+                    "text": cond.get("text", ""),
+                    "icon": _qw_icon_code(cond.get("code", ""), ft),
+                    "wind": _qw_wind_text(h.get("wind")),
+                    "pop": _qw_percent(precip.get("probability")),
+                    "humidity": _qw_percent(h.get("humidity")),
+                    "precip": _qw_num_text(precip.get("amount")),
                 })
-        d_resp = requests.get(f"{host}/v7/weather/7d", params={"location": coord, "key": key, "lang": "zh"}, timeout=10, headers=headers)
-        d_data = d_resp.json()
-        if str(d_data.get("code", "")) == "200" and d_data.get("daily"):
+        d_resp = requests.get(f"{host}/weather/v1/daily/{lat_txt}/{lon_txt}", params={**common, "days": 7}, timeout=10, headers=headers)
+        d_data = d_resp.json() if d_resp.status_code == 200 else {}
+        if d_resp.status_code == 200 and d_data.get("days"):
             self.daily_data = []
-            for d in d_data["daily"]:
+            for d in d_data["days"][:7]:
+                day = d.get("daytime") or {}
+                night = d.get("nighttime") or {}
+                day_cond = day.get("condition") or {}
+                night_cond = night.get("condition") or {}
+                astro = d.get("astro") or {}
+                start_time = d.get("forecastStartTime") or day.get("forecastStartTime") or ""
                 self.daily_data.append({
-                    "date": d.get("fxDate", ""),
-                    "max": d.get("tempMax", "?"),
-                    "min": d.get("tempMin", "?"),
-                    "text_day": d.get("textDay", ""),
-                    "icon_day": d.get("iconDay", ""),
-                    "text_night": d.get("textNight", ""),
-                    "icon_night": d.get("iconNight", ""),
-                    "sr": d.get("sunrise", ""),
-                    "ss": d.get("sunset", ""),
-                    "uv": d.get("uvIndex", ""),
+                    "date": str(start_time)[:10],
+                    "max": _qw_temp(d.get("temperatureMax")),
+                    "min": _qw_temp(d.get("temperatureMin")),
+                    "text_day": day_cond.get("text", ""),
+                    "icon_day": _qw_icon_code(day_cond.get("code", ""), day.get("forecastStartTime") or ""),
+                    "text_night": night_cond.get("text", ""),
+                    "icon_night": _qw_icon_code(night_cond.get("code", ""), night.get("forecastStartTime") or ""),
+                    "sr": astro.get("sunrise", ""),
+                    "ss": astro.get("sunset", ""),
+                    "uv": d.get("uvIndexMax", ""),
                 })
             if self.daily_data:
                 self.sunrise = self.daily_data[0].get("sr", "")
@@ -4635,7 +4780,7 @@ class WeatherForecastDialog(QDialog):
             t_str = h.get("time", "")
             try:
                 if "T" in t_str:
-                    dt = datetime.fromisoformat(t_str.split("+")[0])
+                    dt = datetime.strptime(t_str[:16], "%Y-%m-%dT%H:%M")
                 else:
                     continue
             except Exception:
@@ -4891,11 +5036,56 @@ class WeatherForecastDialog(QDialog):
 
 _WEATHER_CACHE_LOCK = threading.Lock()
 _WEATHER_CACHE = None
-_WEATHER_DAY_MAX = 4
-_WEATHER_NIGHT_MAX = 1
+_WEATHER_DAY_MAX = 25
 _WEATHER_MIN_INTERVAL = 3 * 3600
 _WEATHER_DAY_START = 7
 _WEATHER_DAY_END = 22
+_WINDOWS_GPS_CACHE = {"at": 0.0, "value": None}
+
+
+def _windows_gps_location(timeout=7):
+    if sys.platform != "win32":
+        return None
+    now = time.time()
+    if now - float(_WINDOWS_GPS_CACHE.get("at") or 0) < 600:
+        return _WINDOWS_GPS_CACHE.get("value")
+    ps = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
+                      "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    if not os.path.isfile(ps):
+        ps = "powershell"
+    script = (
+        "Add-Type -AssemblyName System.Runtime.WindowsRuntime;"
+        "$asTask=([System.WindowsRuntimeSystemExtensions].GetMethods()|Where-Object{$_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'})[0];"
+        "function Await($op,$type){$task=$asTask.MakeGenericMethod($type).Invoke($null,@($op));if(-not $task.Wait(4500)){return $null};return $task.Result};"
+        "try{"
+        "[Windows.Devices.Geolocation.Geolocator,Windows.Devices.Geolocation,ContentType=WindowsRuntime]|Out-Null;"
+        "$loc=New-Object Windows.Devices.Geolocation.Geolocator;"
+        "$loc.DesiredAccuracy=[Windows.Devices.Geolocation.PositionAccuracy]::High;"
+        "$loc.ReportInterval=0;"
+        "$pos=Await ($loc.GetGeopositionAsync()) ([Windows.Devices.Geolocation.Geoposition]);"
+        "if($pos){$p=$pos.Coordinate.Point.Position;$inv=[System.Globalization.CultureInfo]::InvariantCulture;"
+        "Write-Output ([string]::Format($inv,'{0:F6}|{1:F6}|{2:F1}',$p.Latitude,$p.Longitude,$pos.Coordinate.Accuracy))}"
+        "}catch{}"
+    )
+    result = None
+    try:
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.run([ps, "-NoProfile", "-NonInteractive", "-Sta", "-Command", script],
+                              capture_output=True, text=True, timeout=timeout, creationflags=flags)
+        lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+        if proc.returncode == 0 and lines:
+            parts = lines[-1].split("|")
+            if len(parts) >= 2:
+                lat = float(parts[0])
+                lon = float(parts[1])
+                acc = float(parts[2]) if len(parts) > 2 and parts[2] else 0.0
+                if -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0 and not (abs(lat) < 1e-6 and abs(lon) < 1e-6):
+                    result = (lat, lon, acc)
+    except Exception:
+        result = None
+    _WINDOWS_GPS_CACHE["at"] = time.time()
+    _WINDOWS_GPS_CACHE["value"] = result
+    return result
 
 
 def _weather_cache_file():
@@ -5010,18 +5200,17 @@ class WeatherFetcher(QObject):
 
     def _cache_allowed(self, entry):
         now = datetime.now()
-        is_day = _WEATHER_DAY_START <= now.hour < _WEATHER_DAY_END
-        counter_key = "day_count" if is_day else "night_count"
-        limit = _WEATHER_DAY_MAX if is_day else _WEATHER_NIGHT_MAX
         last = float(entry.get("saved_at") or 0)
         if time.time() - last < _WEATHER_MIN_INTERVAL:
             return False
         today = now.strftime("%Y-%m-%d")
-        if entry.get("date") == today and int(entry.get(counter_key) or 0) >= limit:
+        used = int(entry.get("day_count") or 0) + int(entry.get("night_count") or 0)
+        if entry.get("date") == today and used >= _WEATHER_DAY_MAX:
             return False
         with _WEATHER_CACHE_LOCK:
             global_entry = _weather_cache_load().get("__global__") or {}
-        if global_entry.get("date") == today and int(global_entry.get(counter_key) or 0) >= limit:
+        global_used = int(global_entry.get("day_count") or 0) + int(global_entry.get("night_count") or 0)
+        if global_entry.get("date") == today and global_used >= _WEATHER_DAY_MAX:
             return False
         return True
 
@@ -5107,8 +5296,8 @@ class WeatherFetcher(QObject):
             try:
                 base = host if host.startswith("http") else "https://" + host
                 resp = requests.get(f"{base}/geo/v2/city/lookup",
-                                    params={"location": city, "key": key, "lang": "zh"},
-                                    headers={"User-Agent": "CountdownDesktop/1.0"}, timeout=6)
+                                    params={"location": city, "lang": "zh"},
+                                    headers={"User-Agent": "CountdownDesktop/1.0", "X-QW-Api-Key": key}, timeout=6)
                 data = resp.json()
                 if str(data.get("code", "")) == "200" and data.get("location"):
                     loc = data["location"][0]
@@ -5231,8 +5420,7 @@ class WeatherFetcher(QObject):
                 return
             if not host.startswith("http"):
                 host = "https://" + host
-            wx_base = f"{host}/v7"
-            aq_base = f"{host}/airquality/v1"
+            headers = {**headers, "X-QW-Api-Key": key}
             geo_base = f"{host}/geo/v2/city/lookup"
 
             lat, lon, name = None, None, ""
@@ -5247,8 +5435,8 @@ class WeatherFetcher(QObject):
                 name, detail_addr = cache["name"], cache["addr"]
             if lat is None and city:
                 try:
-                    geo_params = {"location": city, "key": key, "lang": "zh"}
-                    geo_resp = requests.get(geo_base, params=geo_params, timeout=6, headers=headers)
+                    geo_resp = requests.get(geo_base, params={"location": city, "lang": "zh"},
+                                            timeout=6, headers=headers)
                     geo_data = geo_resp.json()
                     if str(geo_data.get("code", "")) == "200" and geo_data.get("location"):
                         loc = geo_data["location"][0]
@@ -5259,9 +5447,28 @@ class WeatherFetcher(QObject):
                 except Exception as e:
                     debug_print(f"和风地理编码失败: {e}")
             if lat is None:
+                gps = _windows_gps_location()
+                if gps is not None:
+                    lat, lon, gps_acc = gps
+                    name, detail_addr = "当前位置", "GPS 定位"
+                    try:
+                        rev_resp = requests.get(geo_base, params={"location": f"{lon:.2f},{lat:.2f}", "lang": "zh"},
+                                                timeout=6, headers=headers)
+                        rev_data = rev_resp.json() if rev_resp.status_code == 200 else {}
+                        if str(rev_data.get("code", "")) == "200" and rev_data.get("location"):
+                            rloc = rev_data["location"][0]
+                            rname, rdetail = self._pick_cn_name(rloc, "当前位置")
+                            if rname:
+                                name = rname
+                            if rdetail:
+                                detail_addr = rdetail
+                    except Exception as e:
+                        debug_print(f"GPS 反查城市失败: {e}")
+                    debug_print(f"Windows 定位成功: {lat:.4f}, {lon:.4f}, 精度 {gps_acc:.0f}m")
+            if lat is None:
                 try:
-                    geo_params = {"location": "ip", "key": key, "lang": "zh"}
-                    geo_resp = requests.get(geo_base, params=geo_params, timeout=6, headers=headers)
+                    geo_resp = requests.get(geo_base, params={"location": "ip", "lang": "zh"},
+                                            timeout=6, headers=headers)
                     geo_data = geo_resp.json()
                     if str(geo_data.get("code", "")) == "200" and geo_data.get("location"):
                         loc = geo_data["location"][0]
@@ -5272,9 +5479,25 @@ class WeatherFetcher(QObject):
                         debug_print(f"和风GeoAPI IP定位失败: code={geo_data.get('code')}")
                 except Exception as e:
                     debug_print(f"和风 GeoAPI IP 定位失败: {e}")
+            plain_headers = {"User-Agent": "CountdownDesktop/1.0"}
             if lat is None:
                 try:
-                    ip_resp = requests.get("http://ip-api.com/json/?lang=zh-CN", timeout=5, headers=headers)
+                    ip_resp = requests.get("https://ipwho.is/?lang=zh-CN", timeout=5, headers=plain_headers)
+                    ip_data = ip_resp.json()
+                    if ip_data.get("success"):
+                        lat, lon = float(ip_data.get("latitude")), float(ip_data.get("longitude"))
+                        name = ip_data.get("city", "本地")
+                        region = ip_data.get("region", "")
+                        country = ip_data.get("country", "")
+                        parts = [p for p in [country, region, name] if p]
+                        detail_addr = " ".join(parts)
+                    else:
+                        raise Exception("IP定位失败")
+                except Exception as e:
+                    debug_print(f"IP定位失败: {e}")
+            if lat is None:
+                try:
+                    ip_resp = requests.get("http://ip-api.com/json/?lang=zh-CN", timeout=5, headers=plain_headers)
                     ip_data = ip_resp.json()
                     if ip_data.get("status") == "success":
                         lat, lon = ip_data["lat"], ip_data["lon"]
@@ -5294,21 +5517,26 @@ class WeatherFetcher(QObject):
             self.lat, self.lon, self.city_name = lat, lon, name
             self.detailed_address = detail_addr or name
             coord = f"{lon:.2f},{lat:.2f}"
+            lat_txt = f"{lat:.2f}"
+            lon_txt = f"{lon:.2f}"
+            v1_params = {"lang": "zh", "localTime": "true"}
 
-            now_url = f"{wx_base}/weather/now"
-            now_resp = requests.get(now_url, params={"location": coord, "key": key, "lang": "zh"}, timeout=6, headers=headers)
+            now_resp = requests.get(f"{host}/weather/v1/current/{lat_txt}/{lon_txt}",
+                                    params=v1_params, timeout=6, headers=headers)
+            if now_resp.status_code != 200:
+                raise Exception(f"天气API返回 {now_resp.status_code}")
             now_data = now_resp.json()
-            if str(now_data.get("code", "")) != "200" or not now_data.get("now"):
-                raise Exception(f"天气API返回 {now_data.get('code')}")
-            now = now_data["now"]
-            temp = now.get("temp", "?")
-            text = now.get("text", "未知")
-            icon_code = now.get("icon", "")
-            obs_time = now.get("obsTime", "")
+            cond = now_data.get("condition") or {}
+            if not cond:
+                raise Exception("天气API返回缺少实况数据")
+            temp = _qw_temp(now_data.get("temperature"))
+            text = cond.get("text", "未知")
+            obs_time = now_data.get("validTime", "")
+            icon_code = _qw_icon_code(cond.get("code", ""), obs_time)
             time_label = ""
-            if obs_time and "T" in obs_time:
+            if obs_time and "T" in str(obs_time):
                 try:
-                    time_label = obs_time.split("T")[1][:5]
+                    time_label = str(obs_time).split("T")[1][:5]
                 except Exception:
                     time_label = ""
 
@@ -5316,28 +5544,36 @@ class WeatherFetcher(QObject):
             parts = [main_text]
 
             try:
-                aqi_val, cat = None, None
-                aq_url = f"{aq_base}/now/{lon:.2f},{lat:.2f}"
-                aq_resp = requests.get(aq_url, headers={**headers, "X-QW-Api-Key": key}, timeout=6)
+                aqi_val, cat = None, ""
+                aq_resp = requests.get(f"{host}/airquality/v1/current/{lat_txt}/{lon_txt}",
+                                       params={"lang": "zh"}, timeout=6, headers=headers)
                 if aq_resp.status_code == 200:
-                    aq_now = aq_resp.json().get("now") or {}
-                    aqi_val = (aq_now.get("aqi") or {}).get("value") or aq_now.get("aqi")
-                    cat = (aq_now.get("aqi") or {}).get("category") or aq_now.get("category")
-                else:
-                    v7_resp = requests.get(f"{wx_base}/air/now", params={"location": coord, "key": key, "lang": "zh"}, timeout=6, headers=headers)
-                    v7_data = v7_resp.json()
-                    if str(v7_data.get("code", "")) == "200" and v7_data.get("now"):
-                        aqi_val = v7_data["now"].get("aqi")
-                        cat = v7_data["now"].get("category")
-                if aqi_val:
+                    indexes = (aq_resp.json() or {}).get("indexes") or []
+                    chosen = next((it for it in indexes if str(it.get("code", "")) != "qaqi"), None)
+                    if chosen is None and indexes:
+                        chosen = indexes[0]
+                    if isinstance(chosen, dict):
+                        aqi_val = chosen.get("aqiDisplay") or chosen.get("aqi")
+                        cat = chosen.get("category") or ""
+                if aqi_val in (None, ""):
+                    v7_resp = requests.get(f"{host}/v7/air/now",
+                                           params={"location": coord, "lang": "zh"},
+                                           timeout=6, headers=headers)
+                    if v7_resp.status_code == 200:
+                        v7_data = v7_resp.json()
+                        if str(v7_data.get("code", "")) == "200" and v7_data.get("now"):
+                            aqi_val = v7_data["now"].get("aqi")
+                            cat = v7_data["now"].get("category")
+                if aqi_val not in (None, ""):
                     parts.append(f"AQI {aqi_val} {cat or ''}".strip())
             except Exception as e:
                 debug_print(f"和风空气质量获取失败: {e}")
 
             try:
-                idx_url = f"{wx_base}/indices/1d"
-                idx_resp = requests.get(idx_url, params={"location": coord, "key": key, "type": "3"}, timeout=6, headers=headers)
-                idx_data = idx_resp.json()
+                idx_resp = requests.get(f"{host}/v7/indices/1d",
+                                        params={"location": coord, "type": "3", "lang": "zh"},
+                                        timeout=6, headers=headers)
+                idx_data = idx_resp.json() if idx_resp.status_code == 200 else {}
                 if str(idx_data.get("code", "")) == "200" and idx_data.get("daily"):
                     di = idx_data["daily"][0]
                     parts.append(f"穿衣 {di.get('category', '')}")
@@ -5346,17 +5582,18 @@ class WeatherFetcher(QObject):
 
             hourly = []
             try:
-                h_url = f"{wx_base}/weather/24h"
-                h_resp = requests.get(h_url, params={"location": coord, "key": key, "lang": "zh"},
-                                      timeout=6, headers=headers)
-                h_data = h_resp.json()
-                if str(h_data.get("code", "")) == "200":
-                    for item in (h_data.get("hourly") or [])[:24]:
+                h_resp = requests.get(f"{host}/weather/v1/hourly/{lat_txt}/{lon_txt}",
+                                      params={**v1_params, "hours": 24}, timeout=6, headers=headers)
+                h_data = h_resp.json() if h_resp.status_code == 200 else {}
+                if h_resp.status_code == 200:
+                    for item in (h_data.get("hours") or [])[:24]:
+                        hc = item.get("condition") or {}
+                        ft = item.get("forecastTime", "")
                         hourly.append({
-                            "time": item.get("fxTime", ""),
-                            "temp": item.get("temp", ""),
-                            "text": item.get("text", ""),
-                            "icon": item.get("icon", ""),
+                            "time": ft,
+                            "temp": _qw_temp(item.get("temperature")),
+                            "text": hc.get("text", ""),
+                            "icon": _qw_icon_code(hc.get("code", ""), ft),
                         })
             except Exception as e:
                 debug_print(f"和风逐小时预报获取失败: {e}")
@@ -5485,9 +5722,9 @@ def fetch_qweather_sun_times(key, host, city=""):
         return None
     if not host.startswith("http"):
         host = "https://" + host
-    headers = {"User-Agent": "CountdownDesktop/1.0"}
+    headers = {"User-Agent": "CountdownDesktop/1.0", "X-QW-Api-Key": key}
     geo_url = f"{host}/geo/v2/city/lookup"
-    coord = None
+    lat = lon = None
     name = city
     lookup = city
     if "-" in lookup:
@@ -5495,28 +5732,30 @@ def fetch_qweather_sun_times(key, host, city=""):
         lookup = parts[-1] if parts else lookup
     if not lookup:
         lookup = "ip"
-    resp = requests.get(geo_url, params={"location": lookup, "key": key, "lang": "zh"},
+    resp = requests.get(geo_url, params={"location": lookup, "lang": "zh"},
                         headers=headers, timeout=8)
     data = resp.json()
     if str(data.get("code", "")) == "200" and data.get("location"):
         loc = data["location"][0]
-        coord = f"{float(loc['lon']):.2f},{float(loc['lat']):.2f}"
+        lat = float(loc["lat"])
+        lon = float(loc["lon"])
         name = loc.get("adm2") or loc.get("name") or city
-    if not coord:
+    if lat is None or lon is None:
         return None
-    resp = requests.get(f"{host}/v7/weather/7d",
-                        params={"location": coord, "key": key, "lang": "zh"},
+    resp = requests.get(f"{host}/weather/v1/daily/{lat:.2f}/{lon:.2f}",
+                        params={"days": 1, "lang": "zh", "localTime": "true"},
                         headers=headers, timeout=8)
-    data = resp.json()
-    if str(data.get("code", "")) != "200" or not data.get("daily"):
+    data = resp.json() if resp.status_code == 200 else {}
+    days = data.get("days") or []
+    if not days:
         return None
-    today = data["daily"][0]
+    astro = days[0].get("astro") or {}
     return {
-        "sunrise": today.get("sunrise", ""),
-        "sunset": today.get("sunset", ""),
+        "sunrise": astro.get("sunrise", ""),
+        "sunset": astro.get("sunset", ""),
         "city": name or city or "",
-        "lat": coord.split(",")[1],
-        "lon": coord.split(",")[0]
+        "lat": f"{lat:.2f}",
+        "lon": f"{lon:.2f}"
     }
 
 
@@ -5724,9 +5963,9 @@ def parse_permission_manifest(manifest, fallback_perms=PluginPermission.NONE):
         ondemand_raw = p2.get("on_demand") or []
         if not isinstance(ondemand_raw, list):
             ondemand_raw = []
-        if len(ondemand_raw) > 24:
+        if len(ondemand_raw) > 32:
             warnings.append("on_demand_truncated")
-            ondemand_raw = ondemand_raw[:24]
+            ondemand_raw = ondemand_raw[:32]
         for item in ondemand_raw:
             if not isinstance(item, dict):
                 warnings.append("on_demand_invalid")
@@ -7242,6 +7481,10 @@ _PLUGIN_SDK_EXPORTS = (
     "make_num_font", "paint_flat_card", "resource_path", "app_icon",
     "tr", "app_now",
 )
+_PLUGIN_SDK_PROTECTED = frozenset({
+    "write_autostart_registry", "write_startup_registry", "set_autostart",
+    "install_autostart", "remove_autostart",
+})
 
 
 def _install_plugin_sdk_proxy(real_module=None):
@@ -7263,6 +7506,45 @@ def _install_plugin_sdk_proxy(real_module=None):
     def _sdk_getattr(name):
         if name in exports:
             return exports[name]
+        blocked = (name.startswith("_") and not (name.startswith("__") and name.endswith("__"))) or name in _PLUGIN_SDK_PROTECTED
+        if blocked:
+            manager = _AUDIT_MANAGER
+            plugin = None
+            if manager is not None:
+                try:
+                    plugin = getattr(_plugin_context, "current_plugin", None)
+                    if plugin is None:
+                        plugin, _in_plugin = manager._scan_plugin_stack(limit=24)
+                except Exception:
+                    plugin = None
+            if manager is not None and (plugin is not None or _caller_is_plugin_frame(2, 1)):
+                if name in ("_audit_guard", "_audit_suppress", "audit_guard"):
+                    code = "hard.audit_control"
+                    capability = "audit.control"
+                    message = tr("plugin_rt_hard_audit_control")
+                elif "autostart" in name.lower():
+                    code = "hard.autostart"
+                    capability = "autostart"
+                    message = tr("plugin_rt_hard_sdk_internal")
+                else:
+                    code = "hard.manager_access"
+                    capability = "sdk.internal"
+                    message = tr("plugin_rt_hard_sdk_internal")
+                owner = plugin.name if plugin is not None else tr("plugin_rt_unknown_plugin")
+                decision = make_decision(
+                    code, ok=False, capability=capability, origin="api",
+                    operation="module.getattr", plugin=owner, target=name, message=message)
+                prev = getattr(_audit_guard, "active", False)
+                _audit_guard.active = True
+                try:
+                    manager.note_denial(plugin, decision)
+                except Exception:
+                    pass
+                finally:
+                    _audit_guard.active = prev
+                raise PluginPermissionDenied(
+                    message, code=code, capability=capability, origin="api",
+                    plugin=owner, operation="module.getattr", target=name)
         raise AttributeError(f"插件 SDK 不暴露 {name}")
 
     proxy.__dict__["__getattr__"] = _sdk_getattr
@@ -10444,6 +10726,56 @@ class PluginManager(QObject):
                 return owner == name
         return False
 
+    def _revert_plugin_skins(self, filename=None):
+        app = getattr(self, "app", None)
+        if app is None:
+            return False
+        classic = classic_skin_definition()
+        prefix = "plugin:" if filename is None else "plugin:" + str(filename) + ":"
+        changed = False
+        affected = []
+        for project in list(getattr(app, "projects", []) or []):
+            sid = str(getattr(project, "skin_id", "") or "")
+            if not sid.startswith(prefix):
+                continue
+            variant = "dark" if is_system_dark() else "light"
+            try:
+                app.apply_skin_to_project(project, classic, None, variant=variant, persist=False, mode="system")
+            except Exception:
+                project.skin_id = SKIN_CLASSIC_ID
+                project.skin_mode = "system"
+                project.skin_variant = variant
+                project._applied_skin_variant = variant
+                apply_skin_snapshot(project, classic["variants"][variant])
+            changed = True
+            affected.append(project)
+        if changed:
+            for win in list(getattr(app, "windows", []) or []):
+                if getattr(win, "project", None) not in affected:
+                    continue
+                try:
+                    win.refresh()
+                    win.update()
+                except Exception:
+                    pass
+                setup = getattr(win, "setup_dynamic_bg", None)
+                if callable(setup):
+                    try:
+                        setup()
+                    except Exception:
+                        pass
+            fn = getattr(app, "_refresh_skin_library_ui", None)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:
+                    pass
+            try:
+                app.save_config(force=True)
+            except Exception:
+                pass
+        return changed
+
     def _deactivate_plugin_surfaces(self, plugin):
         filename = str(getattr(plugin, "filename", "") or "")
         name = str(getattr(plugin, "name", "") or "")
@@ -10455,11 +10787,11 @@ class PluginManager(QObject):
             if project is not None:
                 bg_id = str(getattr(project, "dynamic_bg_type", "") or "")
                 if bg_id and self._widget_owned_by_plugin(bg_id, filename, name):
-                    project.dynamic_bg_type = "stars"
+                    project.dynamic_bg_type = "tide"
                     changed = True
             fs = str(getattr(win, "temp_fullscreen_bg", "") or "")
             if fs and self._widget_owned_by_plugin(fs, filename, name):
-                win.temp_fullscreen_bg = "stars"
+                win.temp_fullscreen_bg = "tide"
                 changed = True
             if changed:
                 try:
@@ -10521,11 +10853,7 @@ class PluginManager(QObject):
                     pass
         self._refresh_render_pipeline_windows()
         self._refresh_help_surfaces()
-        for project in list(getattr(self.app, "projects", []) or []):
-            sid = str(getattr(project, "skin_id", "") or "")
-            if sid.startswith("plugin:" + filename + ":"):
-                project.skin_id = ""
-                project.skin_variant = ""
+        self._revert_plugin_skins(filename)
         self._refresh_skin_surfaces()
 
     def has_ui_permission(self, plugin):
@@ -12239,12 +12567,18 @@ class PluginManager(QObject):
         self.note_observation(plugin, "hard.dunder_access",
                               tr("plugin_rt_observe_reflect").format(action=action, name=name), "api", str(name))
 
+    _OBSERVE_ALWAYS = frozenset({
+        "allow.app_source_read", "api.direct_app_access", "seal.widget_class",
+        "hard.dunder_access", "origin.unknown_plugin", "origin.suppressed_window",
+        "contract.not_declared",
+    })
+
     def note_observation(self, plugin, code, detail, origin="audit", target=""):
         key = self._player_name(plugin) or tr("plugin_rt_unknown_plugin")
         fingerprint = (key, code, str(target)[:120])
         count = self._observe_seen.get(fingerprint, 0) + 1
         self._observe_seen[fingerprint] = count
-        if count != 1 and count % 50 != 0:
+        if code not in self._OBSERVE_ALWAYS and count != 1 and count % 50 != 0:
             return
         try:
             self.app.append_security_event(key, "observe", code,
@@ -13445,6 +13779,9 @@ class PluginManager(QObject):
         self.app.save_config(force=True)
         if getattr(plugin, "remote", False):
             self._deactivate_plugin_surfaces(plugin)
+        else:
+            self._revert_plugin_skins(getattr(plugin, "filename", None))
+            self._refresh_skin_surfaces()
         self._refresh_plugin_surfaces()
 
     def _refresh_plugin_surfaces(self):
@@ -14904,6 +15241,28 @@ _HOST_SHIM_RUNTIMES = weakref.WeakKeyDictionary()
 _HOST_API_RUNTIMES = weakref.WeakKeyDictionary()
 
 
+class _HostWidgetRegistry(dict):
+
+    def __init__(self, runtime):
+        super().__init__()
+        self._runtime = runtime
+
+    def pop(self, key, *default):
+        self._runtime.widget_classes.pop(("custom_widget", str(key)), None)
+        return super().pop(key, *default)
+
+    def __delitem__(self, key):
+        self._runtime.widget_classes.pop(("custom_widget", str(key)), None)
+        super().__delitem__(key)
+
+    def clear(self):
+        for key in ("custom_widget",):
+            for k in list(self._runtime.widget_classes.keys()):
+                if isinstance(k, tuple) and k and k[0] == key:
+                    self._runtime.widget_classes.pop(k, None)
+        super().clear()
+
+
 class _HostShimApp:
 
     is_plugin_host_shim = True
@@ -14944,11 +15303,38 @@ class _HostShimApp:
         self.theme = get_system_theme()
         self.tray_icon = None
         self.windows = []
+        self._security_events = []
+        self._sensitive_logs = []
+        self.custom_widget_registry = _HostWidgetRegistry(runtime)
 
     def append_sensitive_log(self, plugin, text, target=""):
+        self._sensitive_logs.append({"plugin": plugin, "text": text, "target": target})
+        if len(self._sensitive_logs) > 800:
+            del self._sensitive_logs[:-800]
         self._runtime.send_event("sensitive", {"plugin": plugin, "text": text, "target": target})
 
     def append_security_event(self, plugin, kind, event, target="", reason=""):
+        runtime = _HOST_SHIM_RUNTIMES.get(self)
+        guard = getattr(runtime, "guard", None) if runtime is not None else None
+        if guard is not None:
+            try:
+                owner, in_plugin = guard._scan_plugin_stack(limit=24)
+            except Exception:
+                owner, in_plugin = None, False
+            if owner is not None:
+                plugin = owner.name
+            elif in_plugin:
+                plugin = tr("plugin_rt_unknown_plugin")
+        self._security_events.append({
+            "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "plugin": plugin,
+            "kind": kind,
+            "event": event,
+            "target": target,
+            "detail": reason,
+        })
+        if len(self._security_events) > 800:
+            del self._security_events[:-800]
         self._runtime.send_event("security", {"plugin": plugin, "kind": kind,
                                               "event": event, "target": target, "reason": reason})
 
@@ -15078,6 +15464,14 @@ class HostPluginAPI:
 
     def _register(self, kind, id_name, display_name, widget_class, extra=None):
         self._runtime.widget_classes[(kind, id_name)] = widget_class
+        if kind == "custom_widget":
+            try:
+                shim = getattr(self._runtime, "shim", None)
+                registry = getattr(shim, "custom_widget_registry", None)
+                if isinstance(registry, dict):
+                    registry[str(id_name)] = widget_class
+            except Exception:
+                pass
         payload = {"kind": kind, "id": str(id_name), "name": str(display_name),
                    "plugin": self._filename}
         if extra:
@@ -15817,14 +16211,40 @@ class HostPluginAPI:
             version=int(version or 1))
 
     def provide_service(self, name, handler):
+        self._require(PluginPermission.PLUGIN_CALL, "provide_service",
+                      tr("plugin_rt_deny_perm_generic").format(perm_label(PluginPermission.PLUGIN_CALL)))
         self._observe_contract(PluginPermission.PLUGIN_CALL,
                                tr("plugin_rt_observe_publish_service").format(name=name), str(name))
         self._runtime.provide_service(str(name), self._filename, handler)
 
     def call_service(self, name, *args, **kwargs):
+        self._require(PluginPermission.PLUGIN_CALL, "call_service",
+                      tr("plugin_rt_deny_perm_generic").format(perm_label(PluginPermission.PLUGIN_CALL)))
         self._observe_contract(PluginPermission.PLUGIN_CALL,
                                tr("plugin_rt_observe_call_service").format(name=name), str(name))
-        plugin, handler = self._runtime.call_service(str(name))
+        try:
+            plugin, handler = self._runtime.call_service(str(name))
+        except KeyError:
+            message = tr("plugin_rt_msg_service_missing").format(name)
+            owner = self._name()
+            target = str(name)[:120]
+            decision = make_decision(
+                "host.service_denied", ok=False, capability="plugin.service",
+                origin="api", operation="call_service", plugin=owner,
+                target=target, message=message)
+            manager = self._internal_manager()
+            if manager is not None and self._plugin is not None:
+                prev_active = getattr(_audit_guard, "active", False)
+                _audit_guard.active = True
+                try:
+                    manager.note_denial(self._plugin, decision)
+                except Exception:
+                    pass
+                finally:
+                    _audit_guard.active = prev_active
+            raise PluginPermissionDenied(
+                message, code="host.service_denied", capability="plugin.service",
+                origin="api", plugin=owner, operation="call_service", target=target)
         prev = _plugin_context.current_plugin
         _plugin_context.current_plugin = plugin
         try:
@@ -16600,6 +17020,7 @@ class PluginHostRuntime(QObject):
             win.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
             win.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground, True)
             win.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        scroll = None
         lay = QVBoxLayout(win)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
@@ -16612,6 +17033,8 @@ class PluginHostRuntime(QObject):
             scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
             scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
             scroll.setStyleSheet("QScrollArea { border: none; background: transparent; }")
+            scroll.viewport().setAutoFillBackground(False)
+            scroll.viewport().setStyleSheet("background: transparent;")
             scroll.setWidget(widget)
             lay.addWidget(scroll)
         else:
@@ -16623,9 +17046,13 @@ class PluginHostRuntime(QObject):
         win.resize(max(72, int(params.get("width") or 320)), max(56, int(params.get("height") or 240)))
         if not defer_show:
             win.show()
-        self.windows[token] = {"win": win, "widget": widget, "plugin": plugin,
-                               "kind": kind, "external": external, "wid": int(win.winId())}
+        entry = {"win": win, "widget": widget, "plugin": plugin,
+                 "kind": kind, "external": external, "wid": int(win.winId()),
+                 "scroll": scroll}
+        self.windows[token] = entry
         self._window_tokens[id(win)] = token
+        self._apply_host_settings_theme(entry)
+        self._apply_widget_theme_mode(widget)
         self.send_event("window_created", {"token": token, "wid": int(win.winId())})
         return True
 
@@ -16977,6 +17404,51 @@ class PluginHostRuntime(QObject):
             _plugin_context.current_plugin = None
         return True
 
+    def _apply_host_settings_theme(self, entry):
+        if entry.get("kind") not in ("settings_page", "settings_panel"):
+            return
+        win = entry.get("win")
+        if win is None:
+            return
+        try:
+            theme = getattr(self.shim, "theme", None) or get_system_theme()
+            bg = get_theme_colors(theme).get("dark_bg") or ("#12141C" if getattr(theme, "is_dark", False) else "#FFFFFF")
+        except Exception:
+            bg = "#12141C" if bool(getattr(getattr(self.shim, "theme", None), "is_dark", False)) else "#FFFFFF"
+        try:
+            win.setObjectName("pluginHostSettingsRoot")
+            win.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+            win.setStyleSheet("QWidget#pluginHostSettingsRoot { background-color: %s; }" % bg)
+        except Exception:
+            pass
+        scroll = entry.get("scroll")
+        if scroll is not None:
+            try:
+                scroll.viewport().setAutoFillBackground(False)
+                scroll.viewport().setStyleSheet("background: transparent;")
+            except Exception:
+                pass
+
+    def _apply_widget_theme_mode(self, widget):
+        try:
+            theme = getattr(self.shim, "theme", None)
+            mode = "dark" if getattr(theme, "is_dark", False) else "light"
+        except Exception:
+            mode = "light"
+        fn = getattr(widget, "set_theme_mode", None)
+        if callable(fn):
+            try:
+                fn(mode)
+                return
+            except Exception:
+                pass
+        fn = getattr(widget, "refresh_theme", None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:
+                pass
+
     def _set_theme(self, params):
         try:
             theme = Theme.from_dict(params.get("theme") or {})
@@ -16984,22 +17456,9 @@ class PluginHostRuntime(QObject):
             return False
         self.shim.theme = theme
         self.shim.current_theme = theme.name
-        mode = "dark" if getattr(theme, "is_dark", False) else "light"
         for entry in self.windows.values():
-            widget = entry["widget"]
-            fn = getattr(widget, "set_theme_mode", None)
-            if callable(fn):
-                try:
-                    fn(mode)
-                    continue
-                except Exception:
-                    pass
-            fn = getattr(widget, "refresh_theme", None)
-            if callable(fn):
-                try:
-                    fn()
-                except Exception:
-                    pass
+            self._apply_widget_theme_mode(entry["widget"])
+            self._apply_host_settings_theme(entry)
         return True
 
     def _plugin_import(self, name, globals=None, locals=None, fromlist=(), level=0):
@@ -18129,7 +18588,7 @@ class CountdownProject:
                  use_neon=True, neon_start="#43e97b", neon_end="#38f9d7", neon_glow="#38f9d7",
                  weather_city="",
                  gradient_start=None, gradient_end=None,
-                 dynamic_bg_type="particles", dynamic_fps=30, dynamic_quality="high", graphics_preset="high",
+                 dynamic_bg_type="tide", dynamic_fps=30, dynamic_quality="high", graphics_preset="high",
                  typewriter_interval=15, tip_interval=15, expired_text="已到期",
                  display_format="auto", display_format_template="{days}天 {hours}时 {minutes}分",
                  click_through=False, recur_weekdays=None, recur_end_date="",
@@ -18176,6 +18635,8 @@ class CountdownProject:
         self.custom_sound_start = 0
         self.custom_sound_end = 0
         self.custom_sound_volume = 1.0
+        self.custom_sounds = []
+        self.custom_sound_index = 0
         self.expired_notified_target = ""
         self.pomodoro_work = pomodoro_work
         self.pomodoro_break = pomodoro_break
@@ -18203,6 +18664,8 @@ class CountdownProject:
             gradient_end = "#1a1040" if is_system_dark() else "#e2ecf5"
         self.gradient_start = gradient_start
         self.gradient_end = gradient_end
+        if dynamic_bg_type in ("stars", "particles", "aurora", "sky", "clouds", "silk", "cloudsea", "abyss", "", None):
+            dynamic_bg_type = "tide"
         self.dynamic_bg_type = dynamic_bg_type
         self.dynamic_fps = dynamic_fps
         self.dynamic_quality = dynamic_quality
@@ -18255,6 +18718,7 @@ class CountdownProject:
         return (int(width), int(height))
 
     def to_dict(self):
+        self.ensure_custom_sounds()
         return {
             "name": self.name,
             "target_date": self.target_date,
@@ -18310,6 +18774,8 @@ class CountdownProject:
             "custom_sound_start": self.custom_sound_start,
             "custom_sound_end": self.custom_sound_end,
             "custom_sound_volume": self.custom_sound_volume,
+            "custom_sounds": [dict(item) for item in self.ensure_custom_sounds()],
+            "custom_sound_index": self.custom_sound_index,
             "expired_notified_target": self.expired_notified_target,
             "window_locked": self.window_locked,
             "window_material": self.window_material,
@@ -18361,7 +18827,7 @@ class CountdownProject:
             data.get("weather_city", ""),
             data.get("gradient_start", None),
             data.get("gradient_end", None),
-            data.get("dynamic_bg_type", "particles"),
+            data.get("dynamic_bg_type", "tide"),
             data.get("dynamic_fps", 30),
             data.get("dynamic_quality", "high"),
             data.get("graphics_preset", "high"),
@@ -18415,8 +18881,136 @@ class CountdownProject:
             project.custom_sound_volume = max(0.0, min(1.0, float(volume_value)))
         except (TypeError, ValueError):
             project.custom_sound_volume = 1.0
+        project.custom_sounds = normalize_custom_sound_entries(
+            data.get("custom_sounds"),
+            project.custom_sound_path,
+            project.custom_sound_start,
+            project.custom_sound_end,
+            project.custom_sound_volume,
+        )
+        try:
+            project.custom_sound_index = max(0, int(data.get("custom_sound_index", 0) or 0))
+        except (TypeError, ValueError):
+            project.custom_sound_index = 0
+        project.ensure_custom_sounds()
         normalize_layout_theme_colors(project)
         return project
+
+    def ensure_custom_sounds(self):
+        self.custom_sounds = normalize_custom_sound_entries(
+            getattr(self, "custom_sounds", None),
+            getattr(self, "custom_sound_path", ""),
+            getattr(self, "custom_sound_start", 0),
+            getattr(self, "custom_sound_end", 0),
+            getattr(self, "custom_sound_volume", 1.0),
+        )
+        if not self.custom_sounds:
+            self.custom_sound_index = 0
+            self.custom_sound_path = ""
+            self.custom_sound_start = 0
+            self.custom_sound_end = 0
+            self.custom_sound_volume = 1.0
+            return self.custom_sounds
+        try:
+            idx = int(getattr(self, "custom_sound_index", 0) or 0)
+        except (TypeError, ValueError):
+            idx = 0
+        idx = max(0, min(idx, len(self.custom_sounds) - 1))
+        self.custom_sound_index = idx
+        item = self.custom_sounds[idx]
+        self.custom_sound_path = item["path"]
+        self.custom_sound_start = item["start"]
+        self.custom_sound_end = item["end"]
+        self.custom_sound_volume = item["volume"]
+        return self.custom_sounds
+
+
+def normalize_custom_sound_entries(raw, legacy_path="", legacy_start=0, legacy_end=0, legacy_volume=1.0):
+    entries = []
+    if isinstance(raw, (list, tuple)):
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            path = str(item.get("path", "") or "").strip()
+            if not path:
+                continue
+            try:
+                start = max(0, int(item.get("start", 0) or 0))
+            except (TypeError, ValueError):
+                start = 0
+            try:
+                end = max(0, int(item.get("end", 0) or 0))
+            except (TypeError, ValueError):
+                end = 0
+            try:
+                volume_value = item.get("volume", 1.0)
+                if volume_value is None:
+                    volume_value = 1.0
+                volume = max(0.0, min(1.0, float(volume_value)))
+            except (TypeError, ValueError):
+                volume = 1.0
+            entries.append({"path": path, "start": start, "end": end, "volume": volume})
+    if not entries:
+        legacy = str(legacy_path or "").strip()
+        if legacy:
+            try:
+                start = max(0, int(legacy_start or 0))
+            except (TypeError, ValueError):
+                start = 0
+            try:
+                end = max(0, int(legacy_end or 0))
+            except (TypeError, ValueError):
+                end = 0
+            try:
+                if legacy_volume is None:
+                    legacy_volume = 1.0
+                volume = max(0.0, min(1.0, float(legacy_volume)))
+            except (TypeError, ValueError):
+                volume = 1.0
+            entries.append({"path": legacy, "start": start, "end": end, "volume": volume})
+    return entries
+
+
+def project_custom_sounds(project):
+    if project is None:
+        return []
+    ensure = getattr(project, "ensure_custom_sounds", None)
+    if callable(ensure):
+        try:
+            return ensure()
+        except Exception:
+            pass
+    return normalize_custom_sound_entries(
+        getattr(project, "custom_sounds", None),
+        getattr(project, "custom_sound_path", ""),
+        getattr(project, "custom_sound_start", 0),
+        getattr(project, "custom_sound_end", 0),
+        getattr(project, "custom_sound_volume", 1.0),
+    )
+
+
+def active_project_custom_sound(project):
+    entries = project_custom_sounds(project)
+    if not entries:
+        return None
+    try:
+        idx = int(getattr(project, "custom_sound_index", 0) or 0)
+    except (TypeError, ValueError):
+        idx = 0
+    idx = max(0, min(idx, len(entries) - 1))
+    return entries[idx]
+
+
+def resolve_project_custom_sound(project, data_dir):
+    item = active_project_custom_sound(project)
+    if not item:
+        return None
+    cust = str(item.get("path", "") or "")
+    if not cust:
+        return None
+    sound_path = cust if os.path.isabs(cust) else os.path.join(data_dir, cust)
+    return (sound_path, int(item.get("start", 0) or 0),
+            int(item.get("end", 0) or 0), float(item.get("volume", 1.0) if item.get("volume") is not None else 1.0))
 
 _LAYOUT_THEME_DEFAULTS = {
     ("name", "color"): {"dark": "#FFFFFF", "light": "#1B1D24"},
@@ -18517,7 +19111,7 @@ def project_bg_luminance(project):
             return 0.1 if is_system_dark() else 0.9
         if bg_type == "dynamic":
             dyn = getattr(project, "dynamic_bg_type", "")
-            return 0.35 if dyn == "sky" else 0.12
+            return {"ink": 0.18, "prism": 0.24, "clockwork": 0.20, "contour": 0.22, "tide": 0.12}.get(dyn, 0.14)
     except Exception:
         pass
     return 0.5
@@ -18606,7 +19200,7 @@ def classic_skin_definition():
             "gradient_start": "#FFFFFF" if not dark else "#161922",
             "gradient_end": "#F4F5F7" if not dark else "#0E1016",
             "background_image": "",
-            "dynamic_bg_type": "stars",
+            "dynamic_bg_type": "tide",
             "dynamic_quality": "high",
             "dynamic_fps": 30,
             "window_alpha": 1.0,
@@ -19005,19 +19599,16 @@ class PomodoroWidget(QWidget):
         mode = getattr(proj, "end_sound_mode", "windchime") if proj is not None else "windchime"
         data_dir = getattr(master, "data_dir", None) or resource_path("data")
         if mode == "custom":
-            cust = getattr(proj, "custom_sound_path", "") if proj is not None else ""
-            if not cust:
+            resolved = resolve_project_custom_sound(proj, data_dir)
+            if not resolved:
                 return
-            sound_path = cust if os.path.isabs(cust) else os.path.join(data_dir, cust)
-        else:
-            sound_path = os.path.join(data_dir, "sounds", self._SOUND_FILES.get(mode, "windchime.wav"))
-        if mode == "custom":
-            play_sound_file(sound_path,
-                            getattr(proj, "custom_sound_start", 0) if proj else 0,
-                            getattr(proj, "custom_sound_end", 0) if proj else 0,
-                            getattr(proj, "custom_sound_volume", 1.0) if proj else 1.0)
-        else:
-            play_sound_file(sound_path)
+            sound_path, start, end, volume = resolved
+            if not os.path.exists(sound_path):
+                return
+            play_sound_file(sound_path, start, end, volume)
+            return
+        sound_path = os.path.join(data_dir, "sounds", self._SOUND_FILES.get(mode, "windchime.wav"))
+        play_sound_file(sound_path)
 
     def update_time(self):
         if self.time_left > 0:
@@ -19308,7 +19899,7 @@ class PomodoroBarWidget(PomodoroWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
 
-        pal = flat_palette(widget_is_dark(self))
+        pal = flat_palette(widget_is_dark(self), opaque=float_card_opaque(self))
         paint_flat_card(painter, QRectF(0.5, 0.5, w - 1.0, h - 1.0), min(18.0, h * 0.18), pal)
 
         progress = (self.time_left / self.total_time) if self.total_time > 0 else 0.0
@@ -19557,7 +20148,7 @@ class GlassWeatherWidget(QWidget):
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
 
-        pal = flat_palette(widget_is_dark(self))
+        pal = flat_palette(widget_is_dark(self), opaque=float_card_opaque(self))
         paint_flat_card(painter, QRectF(0.5, 0.5, w - 1.0, h - 1.0), min(18.0, min(w, h) * 0.13), pal)
 
         rc = self._ring_color
@@ -19819,7 +20410,7 @@ class GlassPoemWidget(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
 
-        pal = flat_palette(widget_is_dark(self))
+        pal = flat_palette(widget_is_dark(self), opaque=float_card_opaque(self))
         paint_flat_card(painter, QRectF(0.5, 0.5, w - 1.0, h - 1.0), min(18.0, min(w, h) * 0.15), pal)
 
         accent = QColor(GLASS_INDIGO)
@@ -20226,6 +20817,12 @@ class FloatWidgetWindow(QWidget):
             self.setWindowOpacity(value)
         except Exception:
             pass
+        content = getattr(self, "content", None)
+        if content is not None:
+            try:
+                content.update()
+            except Exception:
+                pass
         self._push_external_options()
         if save:
             self.master.save_config(force=True)
@@ -20759,252 +21356,6 @@ class WidgetPickerDialog(QDialog):
             self._refresh_existing(self._selected)
 
 
-class DynamicWallpaperWidget(QWidget):
-    def __init__(self, parent=None, wallpaper_type="particles", radius=0):
-        super().__init__(parent)
-        self.wallpaper_type = wallpaper_type
-        self.radius = radius
-        self.fps = 30
-        self.quality = "high"
-        self.mouse_x = -1000
-        self.mouse_y = -1000
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        self.timer = QTimer(self)
-        self.timer.setTimerType(Qt.TimerType.PreciseTimer)
-        self.timer.timeout.connect(self.update_frame)
-        self.stars = []
-        self.clouds = []
-        self.particles = []
-        self.ripples = []
-        self._frame_costs = []
-        self._auto_degrade = True
-        self._grad_cache = {}
-        self._line_pen_cache = None
-        self.init_particles()
-        self.start_animation()
-
-    def set_radius(self, radius):
-        self.radius = max(0, int(radius))
-        self.update()
-
-    def set_mouse_pos(self, x, y):
-        self.mouse_x = x
-        self.mouse_y = y
-
-    def trigger_click(self, x, y):
-        self.ripples.append({
-            "x": x, "y": y, "radius": 5, "max_radius": 150,
-            "alpha": 180, "speed": 5
-        })
-        if self.wallpaper_type == "particles":
-            for p in self.particles:
-                dx = p["x"] - x
-                dy = p["y"] - y
-                dist = math.hypot(dx, dy)
-                if dist < 250:
-                    force = (250 - dist) / 8.0
-                    if dist > 0:
-                        p["vx"] += (dx / dist) * force
-                        p["vy"] += (dy / dist) * force
-
-    def init_particles(self):
-        width = QApplication.primaryScreen().size().width()
-        height = QApplication.primaryScreen().size().height()
-        if self.wallpaper_type == "stars":
-            count = {'ultra': 260, 'high': 150, 'medium': 90, 'low': 50}.get(self.quality, 90)
-            for _ in range(count):
-                self.stars.append({
-                    "x": random.randint(0, width), "y": random.randint(0, height),
-                    "size": random.uniform(0.8, 2.5), "speed": random.uniform(0.1, 0.8),
-                    "brightness": random.randint(80, 255), "dir": random.choice([-1, 1]),
-                    "twinkle_speed": random.uniform(3, 10)
-                })
-        elif self.wallpaper_type == "clouds":
-            count = {'ultra': 12, 'high': 8, 'medium': 5, 'low': 3}.get(self.quality, 5)
-            for _ in range(count):
-                self.clouds.append({
-                    "x": random.randint(0, width), "y": random.randint(0, int(height * 0.5)),
-                    "size": random.randint(120, 350), "speed": random.uniform(0.3, 1.5),
-                    "alpha": random.randint(30, 80)
-                })
-        elif self.wallpaper_type == "particles":
-            count = {'ultra': 120, 'high': 60, 'medium': 35, 'low': 20}.get(self.quality, 35)
-            for _ in range(count):
-                angle = random.uniform(0, 2 * math.pi)
-                speed = random.uniform(0.2, 0.7)
-                hue = random.choice([200, 210, 220, 240, 260])
-                self.particles.append({
-                    "x": random.randint(0, width), "y": random.randint(0, height),
-                    "vx": math.cos(angle) * speed, "vy": math.sin(angle) * speed,
-                    "base_vx": math.cos(angle) * speed, "base_vy": math.sin(angle) * speed,
-                    "size": random.uniform(1.5, 3.5), "hue": hue,
-                    "alpha": random.randint(120, 200), "pulse": random.uniform(0, 2 * math.pi)
-                })
-
-    def start_animation(self):
-        self.timer.start(1000 // self.fps)
-
-    def set_fps(self, fps):
-        self.fps = fps
-        self.timer.setInterval(1000 // self.fps)
-
-    def set_quality(self, quality):
-        self.quality = quality
-        self.stars.clear(); self.clouds.clear(); self.particles.clear()
-        self.init_particles()
-
-    def update_frame(self):
-        width, height = self.width(), self.height()
-        if width <= 0 or height <= 0:
-            return
-        frame_start = time.perf_counter()
-        for r in self.ripples[:]:
-            r["radius"] += r["speed"]
-            r["alpha"] -= 4
-            if r["alpha"] <= 0 or r["radius"] >= r["max_radius"]:
-                self.ripples.remove(r)
-        if self.wallpaper_type == "stars":
-            for star in self.stars:
-                star["brightness"] += star["dir"] * star["twinkle_speed"]
-                if star["brightness"] >= 255: star["brightness"] = 255; star["dir"] = -1
-                elif star["brightness"] <= 40: star["brightness"] = 40; star["dir"] = 1
-                star["x"] -= star["speed"]
-                if star["x"] < -5: star["x"] = width + 5; star["y"] = random.randint(0, height)
-        elif self.wallpaper_type == "clouds":
-            for cloud in self.clouds:
-                cloud["x"] -= cloud["speed"]
-                if cloud["x"] + cloud["size"] < 0:
-                    cloud["x"] = width + cloud["size"]
-                    cloud["y"] = random.randint(0, int(height * 0.5))
-        elif self.wallpaper_type == "particles":
-            for p in self.particles:
-                p["pulse"] += 0.04
-                dx = self.mouse_x - p["x"]
-                dy = self.mouse_y - p["y"]
-                dist = math.hypot(dx, dy)
-                if 0 < dist < 180:
-                    force = (180 - dist) / 4000.0
-                    p["vx"] += dx * force
-                    p["vy"] += dy * force
-                p["vx"] = p["vx"] * 0.96 + p["base_vx"] * 0.04
-                p["vy"] = p["vy"] * 0.96 + p["base_vy"] * 0.04
-                p["x"] += p["vx"]
-                p["y"] += p["vy"]
-                if p["x"] < 0 or p["x"] > width: p["vx"] *= -1; p["base_vx"] *= -1; p["x"] = max(0, min(p["x"], width))
-                if p["y"] < 0 or p["y"] > height: p["vy"] *= -1; p["base_vy"] *= -1; p["y"] = max(0, min(p["y"], height))
-        self.update()
-        if self._auto_degrade:
-            cost = time.perf_counter() - frame_start
-            self._frame_costs.append(cost)
-            if len(self._frame_costs) >= 60:
-                avg = sum(self._frame_costs) / len(self._frame_costs)
-                self._frame_costs.clear()
-                budget = 1.0 / max(self.fps, 1)
-                if avg > budget * 0.8:
-                    if self.quality == "high":
-                        self.set_quality("medium")
-                        log_message("动态壁纸检测到性能压力，画质已自动降为中", "INFO")
-                    elif self.quality == "medium":
-                        self.set_quality("low")
-                        log_message("动态壁纸检测到性能压力，画质已自动降为低", "INFO")
-                    elif self.fps > 30:
-                        self.set_fps(30)
-                        log_message("动态壁纸检测到性能压力，帧率已自动降为 30", "INFO")
-
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        if self.radius > 0:
-            path = QPainterPath()
-            path.addRoundedRect(QRectF(self.rect()), self.radius, self.radius)
-            painter.setClipPath(path)
-        if self.wallpaper_type == "stars":
-            gradient = QLinearGradient(0, 0, 0, self.height())
-            gradient.setColorAt(0.0, QColor(6, 6, 24))
-            gradient.setColorAt(0.5, QColor(12, 12, 40))
-            gradient.setColorAt(1.0, QColor(20, 16, 50))
-            painter.fillRect(self.rect(), gradient)
-            for star in self.stars:
-                alpha = int(star["brightness"])
-                color = QColor(200, 220, 255, alpha)
-                painter.setBrush(color); painter.setPen(Qt.PenStyle.NoPen)
-                s = star["size"]
-                if s > 1.8 and alpha > 180:
-                    painter.setPen(QPen(QColor(200, 220, 255, alpha // 3), 0.5))
-                    painter.drawLine(int(star["x"] - s*2), int(star["y"]), int(star["x"] + s*2), int(star["y"]))
-                    painter.drawLine(int(star["x"]), int(star["y"] - s*2), int(star["x"]), int(star["y"] + s*2))
-                    painter.setPen(Qt.PenStyle.NoPen)
-                painter.drawEllipse(QRectF(star["x"], star["y"], s, s))
-        elif self.wallpaper_type == "clouds":
-            ckey = ("clouds", self.width(), self.height())
-            gradient = self._grad_cache.get(ckey)
-            if gradient is None:
-                gradient = QLinearGradient(0, 0, 0, self.height())
-                gradient.setColorAt(0.0, QColor(100, 160, 220))
-                gradient.setColorAt(1.0, QColor(180, 210, 240))
-                self._grad_cache[ckey] = gradient
-            painter.fillRect(self.rect(), gradient)
-            for cloud in self.clouds:
-                painter.setBrush(QColor(255, 255, 255, cloud.get("alpha", 50)))
-                painter.setPen(Qt.PenStyle.NoPen)
-                cx, cy, s = cloud["x"], cloud["y"], cloud["size"]
-                painter.drawEllipse(QRectF(cx, cy, s, s*0.6))
-                painter.drawEllipse(QRectF(cx + s*0.2, cy - s*0.2, s*0.7, s*0.5))
-                painter.drawEllipse(QRectF(cx - s*0.15, cy + s*0.1, s*0.6, s*0.4))
-        elif self.wallpaper_type == "particles":
-            pkey = ("particles", self.width(), self.height())
-            gradient = self._grad_cache.get(pkey)
-            if gradient is None:
-                gradient = QLinearGradient(0, 0, self.width(), self.height())
-                gradient.setColorAt(0.0, QColor(8, 8, 28))
-                gradient.setColorAt(0.3, QColor(14, 10, 36))
-                gradient.setColorAt(0.7, QColor(22, 14, 48))
-                gradient.setColorAt(1.0, QColor(10, 8, 30))
-                self._grad_cache[pkey] = gradient
-            painter.fillRect(self.rect(), gradient)
-            connect_dist = 70
-            cd2 = connect_dist * connect_dist
-            if self._line_pen_cache is None:
-                self._line_pen_cache = [QPen(QColor(100, 160, 255, a), 0.5) for a in range(26)]
-            cell = float(connect_dist)
-            buckets = {}
-            for idx, p in enumerate(self.particles):
-                buckets.setdefault((int(p["x"] // cell), int(p["y"] // cell)), []).append(idx)
-            for (gx, gy), idxs in buckets.items():
-                for a in range(len(idxs)):
-                    pa = self.particles[idxs[a]]
-                    for b in range(a + 1, len(idxs)):
-                        pb = self.particles[idxs[b]]
-                        ddx = pa["x"] - pb["x"]
-                        ddy = pa["y"] - pb["y"]
-                        d2 = ddx * ddx + ddy * ddy
-                        if d2 < cd2:
-                            alpha = int((1 - math.sqrt(d2) / connect_dist) * 25)
-                            painter.setPen(self._line_pen_cache[alpha])
-                            painter.drawLine(int(pa["x"]), int(pa["y"]), int(pb["x"]), int(pb["y"]))
-                    for dx_off, dy_off in ((0, 1), (1, 0), (1, 1), (-1, 1)):
-                        for ib in buckets.get((gx + dx_off, gy + dy_off), ()):
-                            pb = self.particles[ib]
-                            ddx = pa["x"] - pb["x"]
-                            ddy = pa["y"] - pb["y"]
-                            d2 = ddx * ddx + ddy * ddy
-                            if d2 < cd2:
-                                alpha = int((1 - math.sqrt(d2) / connect_dist) * 25)
-                                painter.setPen(self._line_pen_cache[alpha])
-                                painter.drawLine(int(pa["x"]), int(pa["y"]), int(pb["x"]), int(pb["y"]))
-            painter.setPen(Qt.PenStyle.NoPen)
-            for p in self.particles:
-                pulse_size = p["size"] + math.sin(p["pulse"]) * 0.6
-                core_color = QColor.fromHsv(p["hue"], 150, 255, p["alpha"])
-                painter.setBrush(core_color)
-                painter.drawEllipse(QRectF(p["x"] - pulse_size/2, p["y"] - pulse_size/2, pulse_size, pulse_size))
-        for r in self.ripples:
-            pen = QPen(QColor(100, 180, 255, int(r["alpha"])), 1.5)
-            painter.setPen(pen)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawEllipse(QPointF(r["x"], r["y"]), r["radius"], r["radius"])
-
-
 TIDE_PHASES = [
     {"from": 5, "to": 8, "ink": QColor(20, 40, 60), "paper": QColor(240, 224, 199), "negative": False},
     {"from": 8, "to": 17, "ink": QColor(20, 40, 60), "paper": QColor(236, 230, 214), "negative": False},
@@ -21418,1761 +21769,3197 @@ class TideBackgroundWidget(QWidget):
             self._paint_info(painter, g, ink, negative, t)
 
 
-class StaticGradientBackgroundWidget(QWidget):
-    def __init__(self, parent=None, radius=0, bg_type="aurora", message=""):
-        super().__init__(parent)
-        self.radius = radius
-        self._bg_type = str(bg_type or "aurora")
-        self._message = str(message or tr("fs_gpu_paused"))
+_FLOW_GRAIN_CACHE = []
+_FLOW_GLOW_CACHE = {}
+_INK_IMAGE_CACHE = {}
+_CONTOUR_CACHE = {}
+_DYNAMIC_PREVIEW_CACHE = {}
 
-    def set_fps(self, *args, **kwargs):
-        pass
 
-    def set_quality(self, *args, **kwargs):
-        pass
+def _flow_grain():
+    if not _FLOW_GRAIN_CACHE:
+        _FLOW_GRAIN_CACHE.append(_tide_make_grain())
+    return _FLOW_GRAIN_CACHE[0]
 
-    def set_radius(self, radius):
-        self.radius = radius or 0
-        self.update()
 
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        path = QPainterPath()
-        path.addRoundedRect(QRectF(self.rect()), self.radius, self.radius)
-        painter.setClipPath(path)
-        grad = QLinearGradient(0, 0, self.width(), self.height())
-        if self._bg_type == "sky":
-            grad.setColorAt(0.0, QColor("#5C9ED8"))
-            grad.setColorAt(0.55, QColor("#96C6EB"))
-            grad.setColorAt(1.0, QColor("#CDE6F6"))
+def _flow_alpha(hex_color, alpha):
+    c = QColor(hex_color)
+    c.setAlphaF(max(0.0, min(1.0, float(alpha))))
+    return c
+
+
+def _flow_mix(a, b, k):
+    return QColor(int(round(a.red() + (b.red() - a.red()) * k)),
+                  int(round(a.green() + (b.green() - a.green()) * k)),
+                  int(round(a.blue() + (b.blue() - a.blue()) * k)))
+
+
+def _flow_glow(hex_color, alpha=0.85, size=64):
+    key = (str(hex_color), round(float(alpha), 3), int(size))
+    pm = _FLOW_GLOW_CACHE.get(key)
+    if pm is not None:
+        return pm
+    img = QImage(int(size), int(size), QImage.Format.Format_ARGB32_Premultiplied)
+    img.fill(Qt.GlobalColor.transparent)
+    p = QPainter(img)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    c = QColor(hex_color)
+    grad = QRadialGradient(QPointF(size / 2.0, size / 2.0), size / 2.0)
+    for stop, k in ((0.0, 1.0), (0.35, 0.55), (0.70, 0.16), (1.0, 0.0)):
+        cc = QColor(c)
+        cc.setAlphaF(max(0.0, min(1.0, float(alpha) * k)))
+        grad.setColorAt(stop, cc)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QBrush(grad))
+    p.drawEllipse(QRectF(0.0, 0.0, float(size), float(size)))
+    p.end()
+    pm = QPixmap.fromImage(img)
+    _FLOW_GLOW_CACHE[key] = pm
+    return pm
+
+
+def _flow_smooth(lo, hi, x):
+    if hi == lo:
+        return 1.0 if x >= hi else 0.0
+    t = max(0.0, min(1.0, (x - lo) / (hi - lo)))
+    return t * t * (3.0 - 2.0 * t)
+
+
+_INK_PALETTES = {
+    False: {
+        "paperA": "#F4EFE4", "paperB": "#E9E2D2", "paperC": "#EFE8DA",
+        "seal": "#B5432E", "sealInk": "#F6EFE2",
+    },
+    True: {
+        "paperA": "#101A20", "paperB": "#0A1116", "paperC": "#0D161B",
+        "seal": "#C25A43", "sealInk": "#F3EBDD",
+    },
+}
+
+
+def _ink_image(dark):
+    key = bool(dark)
+    pm = _INK_IMAGE_CACHE.get(key)
+    if pm is not None:
+        return pm
+    name = "ink_dark.png" if key else "ink_light.png"
+    path = os.path.join(resource_path("data"), "backgrounds", name)
+    pm = QPixmap(path) if os.path.isfile(path) else QPixmap()
+    _INK_IMAGE_CACHE[key] = pm
+    return pm
+
+
+def _ink_seal(dark):
+    pal = _INK_PALETTES[bool(dark)]
+    img = QImage(128, 128, QImage.Format.Format_ARGB32_Premultiplied)
+    img.fill(Qt.GlobalColor.transparent)
+    p = QPainter(img)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    seal = QColor(pal["seal"])
+    ink = QColor(pal["sealInk"])
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(seal)
+    p.drawRoundedRect(QRectF(8.0, 8.0, 112.0, 112.0), 12.0, 12.0)
+    rng = random.Random(905)
+    for _ in range(110):
+        x = 8.0 + rng.random() * 112.0
+        y = 8.0 + rng.random() * 112.0
+        rr = 0.6 + rng.random() * 1.5
+        c = QColor(ink)
+        c.setAlphaF(0.10 + rng.random() * 0.14)
+        p.setBrush(c)
+        p.drawEllipse(QPointF(x, y), rr, rr)
+    ink_c = QColor(ink)
+    ink_c.setAlphaF(0.86)
+    pen = QPen(ink_c, 7.0)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    p.setPen(pen)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawRect(QRectF(20.0, 20.0, 88.0, 88.0))
+    pen.setWidthF(8.0)
+    p.setPen(pen)
+    path = QPainterPath()
+    path.moveTo(64.0, 34.0)
+    path.lineTo(64.0, 88.0)
+    path.quadTo(64.0, 96.0, 55.0, 94.0)
+    p.drawPath(path)
+    path = QPainterPath()
+    path.moveTo(46.0, 44.0)
+    path.quadTo(44.0, 66.0, 32.0, 78.0)
+    path.moveTo(44.0, 58.0)
+    path.quadTo(52.0, 70.0, 58.0, 82.0)
+    p.drawPath(path)
+    path = QPainterPath()
+    path.moveTo(84.0, 42.0)
+    path.quadTo(86.0, 64.0, 96.0, 76.0)
+    path.moveTo(86.0, 58.0)
+    path.quadTo(78.0, 70.0, 72.0, 82.0)
+    p.drawPath(path)
+    p.end()
+    return QPixmap.fromImage(img)
+
+
+_PRISM_PALETTES = {
+    False: {
+        "bgA": "#ECF0F6", "bgB": "#DDE4EE", "pool": "#FFFFFF", "poolAlpha": 0.9,
+        "vignette": "#546884", "vignetteA": 0.16,
+        "glassTop": "#FFFFFF", "glassMid": "#DCE7F6", "glassLow": "#BCCBE4",
+        "glassAlphaTop": 0.68, "glassAlphaLow": 0.38,
+        "edge": "#4A6484", "edgeAlpha": 0.44, "edgeSoftAlpha": 0.15,
+        "sideAlpha": 0.14, "bottomAlpha": 0.16,
+        "beam": "#FFFFFF", "beamAlpha": 0.85, "beamBlend": "source",
+        "shadowAlpha": 0.20,
+        "spectrum": ["#FF6B80", "#FF9D54", "#FFD86E", "#6FD9A0", "#5FD4EC", "#7B93F2", "#B58BE8"],
+        "spectrumAlpha": 0.62, "blend": "multiply",
+        "dust": "#7A93B0", "grainAlpha": 0.8,
+    },
+    True: {
+        "bgA": "#080C13", "bgB": "#111A27", "pool": "#22344E", "poolAlpha": 0.55,
+        "vignette": "#000206", "vignetteA": 0.62,
+        "glassTop": "#BFE0FF", "glassMid": "#7E9BE0", "glassLow": "#5B6DB8",
+        "glassAlphaTop": 0.20, "glassAlphaLow": 0.10,
+        "edge": "#DDF2FF", "edgeAlpha": 0.62, "edgeSoftAlpha": 0.20,
+        "sideAlpha": 0.10, "bottomAlpha": 0.16,
+        "beam": "#F2FBFF", "beamAlpha": 0.55, "beamBlend": "screen",
+        "shadowAlpha": 0.45,
+        "spectrum": ["#FF4D6A", "#FF8A3D", "#FFD25E", "#58E08C", "#4FD8F5", "#5C7CFF", "#A66CFF"],
+        "spectrumAlpha": 0.52, "blend": "screen",
+        "dust": "#EAF8FF", "grainAlpha": 0.9,
+    },
+}
+
+_SPEC_STOPS = (0.0, 0.17, 0.34, 0.5, 0.67, 0.84, 1.0)
+
+
+def _spec_color(pal, k):
+    cols = pal["spectrum"]
+    stops = _SPEC_STOPS
+    i = 0
+    while i < len(stops) - 2 and k > stops[i + 1]:
+        i += 1
+    span = max(0.0001, stops[i + 1] - stops[i])
+    f = max(0.0, min(1.0, (k - stops[i]) / span))
+    a = QColor(cols[i])
+    b = QColor(cols[i + 1])
+    return (int(round(a.red() + (b.red() - a.red()) * f)),
+            int(round(a.green() + (b.green() - a.green()) * f)),
+            int(round(a.blue() + (b.blue() - a.blue()) * f)))
+
+
+def _prism_geom(t, w, h):
+    cx = 0.315 * w
+    cy = 0.52 * h
+    ang = -0.03 + 0.022 * math.sin(t * 0.11)
+    bob = math.sin(t * 0.17) * 0.007 * h
+    ca = math.cos(ang)
+    sa = math.sin(ang)
+
+    def tf(px, py):
+        dx = px * w - cx
+        dy = py * h - cy
+        return (cx + dx * ca - dy * sa, cy + dx * sa + dy * ca + bob)
+
+    A = tf(0.335, 0.185)
+    B = tf(0.165, 0.725)
+    C = tf(0.475, 0.655)
+    D = (0.050 * w, -0.034 * h)
+    AD = (A[0] + D[0], A[1] + D[1])
+    BD = (B[0] + D[0], B[1] + D[1])
+    CD = (C[0] + D[0], C[1] + D[1])
+    E = (A[0] + (B[0] - A[0]) * 0.43, A[1] + (B[1] - A[1]) * 0.43)
+    X = (A[0] + (C[0] - A[0]) * 0.54, A[1] + (C[1] - A[1]) * 0.54)
+    return {"A": A, "B": B, "C": C, "AD": AD, "BD": BD, "CD": CD, "E": E, "X": X}
+
+
+_CONTOUR_PALETTES = {
+    False: {
+        "bgA": "#F4EFE3", "bgB": "#EBE3D3", "bgC": "#E5DBC8",
+        "grid": "#7C6C50", "gridA": 0.32,
+        "margin": "#5A4A34", "marginA": 0.70,
+        "accent": "#9A4A2E", "labelColor": "#3A2E1E",
+        "bands": ["#F1EBDD", "#EDE6D5", "#E7E0CB", "#E0DCC4", "#D8D9BD", "#CFD4B4",
+                  "#C5CCAA", "#B9C19D", "#C4BC97", "#D1BE92", "#D9B58A", "#D6A47A",
+                  "#C98A62", "#B86B4A"],
+        "lineStops": ["#8E7F66", "#7B8773", "#5F7464", "#4A6358", "#7A5A3C", "#8A3E26"],
+        "vignette": "#5A4630", "vignetteA": 0.26,
+        "river": "#A7C9D1",
+        "shadow": "#2A1E12", "grainAlpha": 0.55,
+        "dialCenter": "#F4EFE3", "dialEdge": "#E5DBC8", "dialInk": "#3A2E1E",
+        "dialMuted": "#5A4A34", "plateC": "#E5DBC8",
+        "brassHi": "#F0DCA8", "brassMid": "#C9B384", "brassLow": "#7A6A4C", "brassLine": "#3A2E1E",
+    },
+    True: {
+        "bgA": "#0E1F29", "bgB": "#0A151D", "bgC": "#071016",
+        "grid": "#3E5A6C", "gridA": 0.35,
+        "margin": "#C9B384", "marginA": 0.68,
+        "accent": "#E2BC74", "labelColor": "#F0DCA8",
+        "bands": ["#122630", "#15303A", "#194042", "#1E514C", "#246158", "#2C7164",
+                  "#3A806B", "#4E8E6E", "#6B9A6E", "#8CA36C", "#B0A86A", "#C9A05E",
+                  "#D18A52", "#C56F45"],
+        "lineStops": ["#3F5A6A", "#4A6E7C", "#5C8A8C", "#86A892", "#B8B78E", "#E2D4A2"],
+        "vignette": "#000206", "vignetteA": 0.72,
+        "river": "#1E5A6E",
+        "shadow": "#000000", "grainAlpha": 0.85,
+        "dialCenter": "#0E1F29", "dialEdge": "#071016", "dialInk": "#F0DCA8",
+        "dialMuted": "#C9B384", "plateC": "#071016",
+        "brassHi": "#F0DCA8", "brassMid": "#C9B384", "brassLow": "#7A6A4C", "brassLine": "#1A1308",
+    },
+}
+
+
+_GUILIN_W = 2.0
+_GUILIN_D = 2.20
+_GUILIN_Z = 0.19
+_GUILIN_EMIN = 70.0
+_GUILIN_ERANGE = 630.0
+_GUILIN_LEVEL_BASE = 190.0
+_GUILIN_LEVEL_STEP = 40.0
+_GUILIN_LIGHT = (-0.45, -0.50, 0.74)
+_GUILIN_MESH_N = {"ultra": 768, "high": 640, "medium": 512, "low": 384}
+_GUILIN_MESH_CACHE = {}
+_GUILIN_TEX_CACHE = {}
+_GUILIN_OVERLAY_CACHE = {}
+_GUILIN_GL = None
+_GUILIN_GL_TRIED = False
+
+_GUILIN_STYLE = {
+    False: {
+        "lineLow": (0.43, 0.49, 0.44), "lineHigh": (0.52, 0.36, 0.26),
+        "haze": (239.0 / 255.0, 232.0 / 255.0, 216.0 / 255.0),
+        "ambient": 0.72, "gain": 0.42, "hazeStrength": 0.55, "occStrength": 0.50,
+        "fallbackA": "#EFE8D8", "fallbackB": "#C9D6B3",
+    },
+    True: {
+        "lineLow": (0.42, 0.60, 0.64), "lineHigh": (0.94, 0.85, 0.64),
+        "haze": (10.0 / 255.0, 24.0 / 255.0, 32.0 / 255.0),
+        "ambient": 0.52, "gain": 0.85, "hazeStrength": 0.62, "occStrength": 0.50,
+        "fallbackA": "#0E2831", "fallbackB": "#1E5653",
+    },
+}
+
+_GUILIN_VS = """#version 120
+attribute vec3 aPos;
+uniform mat4 uMvp;
+uniform vec2 uWorld;
+uniform vec2 uDepthRow;
+varying vec2 vUv;
+varying vec3 vWorld;
+varying float vDepth;
+void main(){
+    float u = aPos.x / uWorld.x + 0.5;
+    float v = aPos.y / uWorld.y + 0.5;
+    vUv = vec2(u, v);
+    vWorld = aPos;
+    vDepth = dot(aPos.xy, uDepthRow);
+    gl_Position = uMvp * vec4(aPos, 1.0);
+}
+"""
+
+_GUILIN_FS = """#version 120
+uniform sampler2D uAlbedo;
+uniform sampler2D uRelief;
+uniform vec2 uWorld;
+uniform vec2 uTexel;
+uniform float uZMax;
+uniform float uElevMin;
+uniform float uElevRange;
+uniform float uLevelBase;
+uniform float uLevelStep;
+uniform vec3 uLightDir;
+uniform vec3 uLineLow;
+uniform vec3 uLineHigh;
+uniform vec3 uHazeColor;
+uniform float uAmbient;
+uniform float uGain;
+uniform float uHazeStart;
+uniform float uHazeSpan;
+uniform float uHazeStrength;
+uniform float uOccStrength;
+uniform vec2 uFragSize;
+uniform float uRadius;
+varying vec2 vUv;
+varying vec3 vWorld;
+varying float vDepth;
+
+float decodeH(vec4 rel){
+    return (rel.r * 65280.0 + rel.g * 255.0) / 65535.0;
+}
+
+void main(){
+    if (uRadius > 0.5) {
+        vec2 q = abs(gl_FragCoord.xy - 0.5 * uFragSize) - (0.5 * uFragSize - uRadius);
+        float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - uRadius;
+        if (d > 0.0) discard;
+    }
+    vec2 uv = clamp(vUv, 0.0, 1.0);
+    vec4 rel = texture2D(uRelief, uv);
+    float h = decodeH(rel);
+    vec2 nOff = uTexel * 2.0;
+    float hL = decodeH(texture2D(uRelief, uv - vec2(nOff.x, 0.0)));
+    float hR = decodeH(texture2D(uRelief, uv + vec2(nOff.x, 0.0)));
+    float hU = decodeH(texture2D(uRelief, uv - vec2(0.0, nOff.y)));
+    float hD = decodeH(texture2D(uRelief, uv + vec2(0.0, nOff.y)));
+    float dzdx = (hR - hL) * uZMax / (4.0 * uWorld.x * uTexel.x);
+    float dzdy = (hD - hU) * uZMax / (4.0 * uWorld.y * uTexel.y);
+    vec3 n = normalize(vec3(-dzdx, -dzdy, 1.0));
+    float diff = max(dot(n, uLightDir), 0.0);
+    vec3 albedo = texture2D(uAlbedo, uv).rgb;
+    vec3 col = albedo * (uAmbient + uGain * diff);
+    float occ = rel.a;
+    col *= (1.0 - uOccStrength * occ);
+    float water = rel.b;
+    float elev = h * uElevRange + uElevMin;
+    float e = (elev - uLevelBase) / uLevelStep;
+    float fw = fwidth(e);
+    float f = abs(fract(e + 0.5) - 0.5);
+    float lineMin = 1.0 - smoothstep(fw * 0.36, fw * 0.95, f);
+    float lineMaj = 1.0 - smoothstep(fw * 0.80, fw * 1.90, f);
+    float lv = floor(e + 0.5);
+    float isMaj = (mod(lv, 2.0) < 0.5) ? 1.0 : 0.0;
+    float inRange = step(0.0, e);
+    vec3 lc = mix(uLineLow, uLineHigh, clamp((elev - 190.0) / 380.0, 0.0, 1.0));
+    col = mix(col, lc, lineMin * 0.12 * (1.0 - isMaj) * inRange * (1.0 - water));
+    col = mix(col, lc, lineMaj * 0.40 * isMaj * inRange * (1.0 - water));
+    float haze = clamp((uHazeStart - vDepth) / uHazeSpan, 0.0, 1.0);
+    haze = pow(haze, 1.35) * uHazeStrength;
+    col = mix(col, uHazeColor, haze);
+    gl_FragColor = vec4(col, 1.0);
+}
+"""
+
+
+def _guilin_gl():
+    global _GUILIN_GL, _GUILIN_GL_TRIED
+    if _GUILIN_GL_TRIED:
+        return _GUILIN_GL
+    _GUILIN_GL_TRIED = True
+    try:
+        if not HAS_OPENGL or QOpenGLWidget is None:
+            return None
+        if sys.platform == "win32":
+            gl = ctypes.WinDLL("opengl32")
+            gl.glClearColor.argtypes = [ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float]
+            gl.glClear.argtypes = [ctypes.c_uint]
+            gl.glEnable.argtypes = [ctypes.c_uint]
+            gl.glDisable.argtypes = [ctypes.c_uint]
+            gl.glDepthFunc.argtypes = [ctypes.c_uint]
+            gl.glViewport.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+            gl.glDrawElements.argtypes = [ctypes.c_uint, ctypes.c_int, ctypes.c_uint, ctypes.c_void_p]
+            gl.glDrawElements.restype = None
+            _GUILIN_GL = gl
         else:
-            grad.setColorAt(0.0, QColor("#071226"))
-            grad.setColorAt(0.45, QColor("#123B4A"))
-            grad.setColorAt(1.0, QColor("#1E5F4E"))
-        painter.fillRect(self.rect(), grad)
-        painter.setPen(QColor(255, 255, 255, 190))
-        font = QFont("Microsoft YaHei", 10)
-        painter.setFont(font)
-        painter.drawText(QRectF(0, self.height() - 42, self.width(), 28),
-                         Qt.AlignmentFlag.AlignCenter, self._message)
+            _GUILIN_GL = None
+    except Exception:
+        _GUILIN_GL = None
+    return _GUILIN_GL
 
 
-class AuroraBackgroundWidget(QWidget):
-    """3D透视极光背景 - 多层体积光幕 + 透视投影 + 远山剪影"""
+def _guilin_gl_ready():
+    return _guilin_gl() is not None and HAS_OPENGL and QOpenGLWidget is not None
+
+
+def _guilin_asset_path(name):
+    p = os.path.join(resource_path("data"), "backgrounds", name)
+    if os.path.isfile(p):
+        return p
+    try:
+        alt = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "backgrounds", name)
+        if os.path.isfile(alt):
+            return alt
+    except Exception:
+        pass
+    return p
+
+
+def _guilin_relief_image():
+    img = _GUILIN_TEX_CACHE.get("relief_src")
+    if img is None:
+        path = _guilin_asset_path("guilin_relief.png")
+        if not os.path.isfile(path):
+            return None
+        img = QImage(path)
+        if img.isNull():
+            return None
+        img = img.convertToFormat(QImage.Format.Format_RGBA8888)
+        _GUILIN_TEX_CACHE["relief_src"] = img
+    return img
+
+
+def _guilin_height_grid(img, n):
+    key = ("grid", n)
+    cached = _GUILIN_MESH_CACHE.get(key)
+    if cached is not None:
+        return cached
+    w = img.width()
+    h = img.height()
+    ptr = img.constBits()
+    ptr.setsize(img.sizeInBytes())
+    arr = np.frombuffer(ptr, dtype=np.uint8).reshape(h, img.bytesPerLine())[:, :w * 4].reshape(h, w, 4)
+    hn = (arr[..., 0].astype(np.float32) * 256.0 + arr[..., 1].astype(np.float32)) / 65535.0
+    ys = (np.arange(n, dtype=np.float32) + 0.5) / n * h - 0.5
+    xs = (np.arange(n, dtype=np.float32) + 0.5) / n * w - 0.5
+    y0 = np.clip(np.floor(ys).astype(np.int32), 0, h - 1)
+    x0 = np.clip(np.floor(xs).astype(np.int32), 0, w - 1)
+    y1 = np.clip(y0 + 1, 0, h - 1)
+    x1 = np.clip(x0 + 1, 0, w - 1)
+    wy = (ys - y0)[:, None]
+    wx = (xs - x0)[None, :]
+    top = hn[y0][:, x0] * (1.0 - wx) + hn[y0][:, x1] * wx
+    bot = hn[y1][:, x0] * (1.0 - wx) + hn[y1][:, x1] * wx
+    grid = (top * (1.0 - wy) + bot * wy).astype(np.float32)
+    _GUILIN_MESH_CACHE[key] = grid
+    return grid
+
+
+def _guilin_build_mesh(quality):
+    q = quality if quality in _GUILIN_MESH_N else "high"
+    key = ("mesh", q)
+    cached = _GUILIN_MESH_CACHE.get(key)
+    if cached is not None:
+        return cached
+    img = _guilin_relief_image()
+    if img is None:
+        return None
+    n = _GUILIN_MESH_N[q]
+    hgrid = _guilin_height_grid(img, n)
+    gx = np.linspace(-_GUILIN_W * 0.5, _GUILIN_W * 0.5, n, dtype=np.float32)
+    gy = np.linspace(-_GUILIN_D * 0.5, _GUILIN_D * 0.5, n, dtype=np.float32)
+    X = np.broadcast_to(gx[None, :], (n, n))
+    Y = np.broadcast_to(gy[:, None], (n, n))
+    Z = hgrid * _GUILIN_Z
+    verts = np.ascontiguousarray(np.stack([X, Y, Z], axis=-1).reshape(-1, 3).astype(np.float32))
+    idx = np.arange(n * n, dtype=np.uint32).reshape(n, n)
+    a = idx[:-1, :-1].ravel()
+    b = idx[:-1, 1:].ravel()
+    c = idx[1:, :-1].ravel()
+    d = idx[1:, 1:].ravel()
+    tris = np.ascontiguousarray(np.stack([a, c, b, b, c, d], axis=-1).reshape(-1).astype(np.uint32))
+    out = {
+        "verts": verts, "tris": tris, "count": int(tris.size),
+        "z_edge": float(hgrid[-1].max()) * _GUILIN_Z,
+    }
+    if len(_GUILIN_MESH_CACHE) > 24:
+        for k in [k for k in _GUILIN_MESH_CACHE if isinstance(k, tuple) and k[0] == "mesh" and k != key][:2]:
+            _GUILIN_MESH_CACHE.pop(k, None)
+    _GUILIN_MESH_CACHE[key] = out
+    return out
+
+
+def _guilin_build_overlay(w, h, dark, dpr):
+    key = (int(w), int(h), bool(dark), int(round(dpr * 100)))
+    cached = _GUILIN_OVERLAY_CACHE.get(key)
+    if cached is not None:
+        return cached
+    pal = _CONTOUR_PALETTES[bool(dark)]
+    m = float(min(w, h))
+    img = QImage(int(round(w * dpr)), int(round(h * dpr)), QImage.Format.Format_ARGB32_Premultiplied)
+    img.setDevicePixelRatio(dpr)
+    img.fill(Qt.GlobalColor.transparent)
+    p = QPainter(img)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+    inset = m * 0.030
+    inner = inset + m * 0.008
+    margin_c = QColor(pal["margin"])
+    margin_c.setAlphaF(pal["marginA"])
+    p.setPen(QPen(margin_c, max(1.4, m * 0.0022)))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawRect(QRectF(inset, inset, w - 2.0 * inset, h - 2.0 * inset))
+    mc2 = QColor(pal["margin"])
+    mc2.setAlphaF(pal["marginA"] * 0.6)
+    p.setPen(QPen(mc2, max(0.8, m * 0.0011)))
+    p.drawRect(QRectF(inner, inner, w - 2.0 * inner, h - 2.0 * inner))
+    tick_c = QColor(pal["margin"])
+    tick_c.setAlphaF(pal["marginA"] * 0.8)
+    p.setPen(QPen(tick_c, max(0.9, m * 0.0013)))
+    for i in range(25):
+        x = inset + (w - 2.0 * inset) * i / 24.0
+        p.drawLine(QPointF(x, inset), QPointF(x, inset + m * (0.010 if i % 2 == 0 else 0.005)))
+        p.drawLine(QPointF(x, h - inset), QPointF(x, h - inset - m * (0.010 if i % 2 == 0 else 0.005)))
+    for i in range(13):
+        y = inset + (h - 2.0 * inset) * i / 13.0
+        p.drawLine(QPointF(inset, y), QPointF(inset + m * (0.010 if i % 2 == 0 else 0.005), y))
+        p.drawLine(QPointF(w - inset, y), QPointF(w - inset - m * (0.010 if i % 2 == 0 else 0.005), y))
+    serif = _clockwork_serif_family()
+    tx = inset + m * 0.030
+    by = h - inset - m * 0.040
+    margin_main = QColor(pal["margin"])
+    margin_main.setAlphaF(min(1.0, pal["marginA"] + 0.08))
+    title_font = QFont(serif)
+    title_font.setPixelSize(max(10, int(m * 0.022)))
+    title_font.setWeight(QFont.Weight.DemiBold)
+    title_font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, max(1.5, m * 0.0035))
+    p.setFont(title_font)
+    p.setPen(margin_main)
+    p.drawText(QPointF(tx, by - m * 0.040), "GUILIN · YANGSHUO")
+    sub_font = QFont(serif)
+    sub_font.setPixelSize(max(8, int(m * 0.0125)))
+    sub_font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, max(1.2, m * 0.0028))
+    p.setFont(sub_font)
+    subc = QColor(pal["margin"])
+    subc.setAlphaF(pal["marginA"] * 0.9)
+    p.setPen(subc)
+    p.drawText(QPointF(tx, by - m * 0.021), "LI RIVER KARST  ·  REAL DEM  ·  ELEVATION 100–700 M")
+    bar_y = by - m * 0.008
+    seg = m * 0.070
+    bar_h = m * 0.0055
+    for i in range(4):
+        x0 = tx + i * seg
+        p.setPen(QPen(subc, max(0.8, m * 0.0011)))
+        if i % 2 == 0:
+            p.setBrush(subc)
+        else:
+            p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRect(QRectF(x0, bar_y, seg, bar_h))
+    scale_font = QFont(_clockwork_mono_family())
+    scale_font.setPixelSize(max(7, int(m * 0.0105)))
+    p.setFont(scale_font)
+    p.setPen(subc)
+    for i, lab in ((0, "0"), (1, "500"), (2, "1000"), (4, "2000 m")):
+        p.drawText(QPointF(tx + i * seg, bar_y + bar_h + m * 0.014), lab)
+    ccx = w - inset - m * 0.072
+    ccy = inset + m * 0.072
+    cr_r = m * 0.042
+    rose_c = QColor(pal["margin"])
+    rose_c.setAlphaF(pal["marginA"])
+    p.setPen(QPen(rose_c, max(1.0, m * 0.0015)))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawEllipse(QPointF(ccx, ccy), cr_r, cr_r)
+    p.setPen(QPen(rose_c, max(0.7, m * 0.0010)))
+    p.drawEllipse(QPointF(ccx, ccy), cr_r * 0.78, cr_r * 0.78)
+    for i in range(16):
+        ang = i * 2.0 * math.pi / 16.0
+        r0 = cr_r * (0.78 if i % 4 == 0 else 0.86)
+        p.drawLine(QPointF(ccx + math.cos(ang) * r0, ccy + math.sin(ang) * r0),
+                   QPointF(ccx + math.cos(ang) * cr_r, ccy + math.sin(ang) * cr_r))
+    ac = QColor(pal["accent"])
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(ac)
+    p.drawPolygon(QPolygonF([
+        QPointF(ccx, ccy - cr_r * 0.86),
+        QPointF(ccx + cr_r * 0.13, ccy),
+        QPointF(ccx - cr_r * 0.13, ccy),
+    ]))
+    p.setBrush(QColor(pal["margin"]))
+    p.drawPolygon(QPolygonF([
+        QPointF(ccx, ccy + cr_r * 0.60),
+        QPointF(ccx + cr_r * 0.10, ccy),
+        QPointF(ccx - cr_r * 0.10, ccy),
+    ]))
+    p.setBrush(rose_c)
+    p.drawEllipse(QPointF(ccx, ccy), cr_r * 0.07, cr_r * 0.07)
+    nf = QFont(serif)
+    nf.setPixelSize(max(8, int(m * 0.012)))
+    nf.setWeight(QFont.Weight.DemiBold)
+    p.setFont(nf)
+    p.setPen(rose_c)
+    fmn = QFontMetricsF(nf)
+    p.drawText(QPointF(ccx - fmn.horizontalAdvance("N") / 2.0, ccy - cr_r * 0.92), "N")
+    cf = QFont(_clockwork_mono_family())
+    cf.setPixelSize(max(7, int(m * 0.0105)))
+    p.setFont(cf)
+    p.setPen(subc)
+    coord = "N 24°54′  E 110°31′"
+    fmc = QFontMetricsF(cf)
+    p.drawText(QPointF(w - inset - m * 0.030 - fmc.horizontalAdvance(coord), h - inset - m * 0.026), coord)
+    hint = tr("fs_contour_drag_hint")
+    hint_font = QFont(serif)
+    hint_font.setPixelSize(max(8, int(m * 0.0125)))
+    hint_font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, max(1.0, m * 0.0025))
+    p.setFont(hint_font)
+    hc = QColor(pal["accent"])
+    hc.setAlphaF(0.85)
+    p.setPen(hc)
+    fmh = QFontMetricsF(hint_font)
+    p.drawText(QPointF(w - inset - m * 0.030 - fmh.horizontalAdvance(hint), h - inset - m * 0.050), hint)
+    p.end()
+    if len(_GUILIN_OVERLAY_CACHE) > 8:
+        _GUILIN_OVERLAY_CACHE.clear()
+    _GUILIN_OVERLAY_CACHE[key] = img
+    return img
+
+
+class _BuiltinFlowBg(QWidget):
     def __init__(self, parent=None, radius=0):
         super().__init__(parent)
-        self.radius = radius
+        self.radius = max(0, int(radius or 0))
         self.fps = 30
         self.quality = "high"
+        self.info_mode = False
         self._t = 0.0
-        self._stars = []
-        self._mountains = []
-        self._cache = None
-        self._frame_costs = []
-        self._auto_degrade = True
-        self._target_fps = 30
-        self._degraded = False
+        self._bufs = {}
+        self._base_cache = None
+        self._base_key = None
+        self._elapsed = QElapsedTimer()
+        self._elapsed.start()
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.timer = QTimer(self)
         self.timer.setTimerType(Qt.TimerType.PreciseTimer)
         self.timer.timeout.connect(self._tick)
-        self._init_stars()
-        self._init_mountains()
-        self.set_fps(30)
+        self.timer.start(33)
 
     def set_radius(self, radius):
-        self.radius = max(0, int(radius))
-        self.update()
+        r = max(0, int(radius or 0))
+        if r != self.radius:
+            self.radius = r
+            self._base_cache = None
+            self._base_key = None
+            self.update()
 
     def set_fps(self, fps):
-        self._target_fps = max(15, int(fps))
-        if not self._degraded:
-            self.fps = self._target_fps
-        self.timer.start(1000 // max(self.fps, 15))
-
-    def set_quality(self, quality):
-        self.quality = quality
-        self._cache = None
-        self._init_stars()
-        self._frame_costs.clear()
-        self._degraded = False
-
-    def _scale_factor(self):
-        if self.quality == "ultra":
-            return 2
-        if self.quality == "high":
-            return 3
-        if self.quality == "medium":
-            return 4
-        return 6
-
-    def _init_stars(self):
-        count = 220 if self.quality == "ultra" else (160 if self.quality == "high" else (90 if self.quality == "medium" else 50))
-        self._stars = [{
-            "x": random.random(), "y": random.random() * 0.5,
-            "size": random.uniform(0.4, 2.0),
-            "twinkle": random.uniform(0, 6.2832),
-            "speed": random.uniform(1.5, 5.5)
-        } for _ in range(count)]
-
-    def _init_mountains(self):
-        layers = []
-        for layer in range(3):
-            pts = []
-            n = 24 + layer * 8
-            base_h = 0.76 + layer * 0.06
-            amp = 0.06 - layer * 0.014
-            for i in range(n + 1):
-                x = i / n
-                h = base_h - amp * (0.5 + 0.5 * math.sin(x * (6 + layer * 3) + layer * 1.7) * math.sin(x * (13 + layer * 5) + layer))
-                pts.append((x, h))
-            layers.append(pts)
-        self._mountains = layers
-
-    def _ensure_cache(self, w, h):
-        scale = self._scale_factor()
-        rw = max(2, w // scale)
-        rh = max(2, h // scale)
-        if self._cache and self._cache[0] == rw and self._cache[1] == rh:
-            return self._cache
-        xs = np.linspace(0.0, 1.0, rw, dtype=np.float32)
-        ys = np.linspace(0.0, 1.0, rh, dtype=np.float32)
-        X, Y = np.meshgrid(xs, ys)
-        self._cache = (rw, rh, scale, X, Y)
-        return self._cache
-
-    def _render_aurora_3d(self, X, Y, t):
-        """3D透视极光：地平线起源的体积光幕，向上延伸，远处汇聚到灭点"""
-        horizon = 0.66
-        height_above = np.clip(horizon - Y, 0, horizon) / horizon
-        breath = 0.78 + 0.22 * math.sin(t * 0.4)
-
-        intensity = np.zeros_like(X)
-        r_acc = np.zeros_like(X)
-        g_acc = np.zeros_like(X)
-        b_acc = np.zeros_like(X)
-        band_sum = np.zeros_like(X)
-
-        bands = [
-            {"cx": 0.50, "speed": 0.060, "warp": 5.2, "amp": 0.075, "w": 0.14, "rgb": (51, 255, 140), "i": 1.00, "phase": 0.0},
-            {"cx": 0.36, "speed": 0.045, "warp": 6.8, "amp": 0.065, "w": 0.12, "rgb": (77, 217, 255), "i": 0.85, "phase": 1.6},
-            {"cx": 0.64, "speed": 0.075, "warp": 4.5, "amp": 0.085, "w": 0.13, "rgb": (77, 230, 204), "i": 0.75, "phase": 3.1},
-            {"cx": 0.44, "speed": 0.050, "warp": 7.5, "amp": 0.055, "w": 0.10, "rgb": (140, 89, 217), "i": 0.55, "phase": 4.7},
-            {"cx": 0.56, "speed": 0.055, "warp": 6.0, "amp": 0.060, "w": 0.11, "rgb": (242, 115, 191), "i": 0.40, "phase": 6.2},
-        ]
-
-        n_bands = max(len(bands), 1)
-        for k, b in enumerate(bands):
-            phase = t * b["speed"] + b["phase"]
-            s_mod = math.sin(t * 0.3 + b["phase"])
-            spread = 0.08 + height_above * 0.22
-            curve_x = b["cx"] + b["amp"] * np.sin(X * b["warp"] + phase) * (0.7 + 0.3 * s_mod) + 0.035 * np.sin(X * (b["warp"] * 2.3) + phase * 1.6) + 0.025 * np.sin(X * (b["warp"] * 1.7) + phase * 2.2)
-            curve_x += (X - b["cx"]) * height_above * 0.3
-            dx = X - curve_x
-            band_w = b["w"] * (0.6 + 0.4 * np.sin(X * 9.0 + phase * 0.7)) + spread
-            horiz_falloff = np.exp(-(dx ** 2) / (2.0 * band_w ** 2))
-
-            edge_noise = 0.7 + 0.3 * self._fbm_approx(X, Y, t)
-            horiz_falloff = horiz_falloff * edge_noise
-
-            curtain_top = horizon - 0.02 * np.sin(X * 8.0 + phase)
-            curtain_h = 0.42 + 0.18 * np.sin(X * 7.0 + phase * 0.9) + 0.08 * np.sin(X * 18.0 + phase * 1.8)
-            curtain_h = np.clip(curtain_h, 0.15, 0.62)
-
-            y_in_curtain = (curtain_top - Y) / (curtain_h + 1e-6)
-            vert = np.exp(-(y_in_curtain ** 2) * 2.2)
-            vert = vert * (Y < curtain_top + 0.02) * (Y > curtain_top - curtain_h - 0.05)
-
-            streak = 0.35 + 0.65 * np.sin(X * (26 + k * 6) + phase * 2.0 + y_in_curtain * 14)
-            streak = np.where(streak > 0, streak, 0)
-
-            bottom_fade = np.clip(1.0 - y_in_curtain * 0.4, 0.3, 1.0)
-            band_breath = 0.7 + 0.3 * math.sin(t * 0.4 + b["phase"])
-            band_i = horiz_falloff * vert * streak * bottom_fade * b["i"] * band_breath * breath
-            band_sum += band_i
-            intensity += band_i
-            persp = k / max(n_bands - 1, 1)
-            lum = 0.33 * b["rgb"][0] + 0.33 * b["rgb"][1] + 0.33 * b["rgb"][2]
-            cr = b["rgb"][0] * (1 - persp * 0.22) + lum * persp * 0.22
-            cg = b["rgb"][1] * (1 - persp * 0.22) + lum * persp * 0.22
-            cb = b["rgb"][2] * (1 - persp * 0.22) + lum * persp * 0.22
-            cr = cr * (1 - persp * 0.12) + 63.75 * persp * 0.12
-            cg = cg * (1 - persp * 0.12) + 89.25 * persp * 0.12
-            cb = cb * (1 - persp * 0.12) + 153.0 * persp * 0.12
-            r_acc += band_i * cr
-            g_acc += band_i * cg
-            b_acc += band_i * cb
-
-            if k < 2:
-                edge = np.clip(np.abs(dx) / band_w, 0, 1)
-                edge = np.where(edge < 0.3, 0, (edge - 0.3) / 0.7)
-                edge = edge * horiz_falloff * vert * streak
-                r_acc += edge * (153 * 0.15 + 230 * 0.10) * b["i"]
-                g_acc += edge * (51 * 0.15 + 77 * 0.10) * b["i"]
-                b_acc += edge * (204 * 0.15 + 179 * 0.10) * b["i"]
-                intensity += edge * 0.25 * b["i"]
-
-        intensity += band_sum * 0.15
-        r_acc += band_sum * 0.15 * 200
-        g_acc += band_sum * 0.15 * 200
-        b_acc += band_sum * 0.15 * 200
-
-        intensity_norm = np.clip(intensity, 0, 1.8)
-        r_col = np.clip(r_acc / (intensity + 1e-6), 0, 255) * intensity_norm
-        g_col = np.clip(g_acc / (intensity + 1e-6), 0, 255) * intensity_norm
-        b_col = np.clip(b_acc / (intensity + 1e-6), 0, 255) * intensity_norm
-        return r_col, g_col, b_col, intensity_norm
-
-    def _fbm_approx(self, X, Y, t):
-        """轻量 fbm 近似，用于边缘晕染"""
-        v = 0.5 * np.sin(X * 6.0 + t * 0.1) * np.cos(Y * 6.0)
-        v += 0.25 * np.sin(X * 12.0 + t * 0.15) * np.cos(Y * 12.0)
-        v += 0.125 * np.sin(X * 24.0 + t * 0.2) * np.cos(Y * 24.0)
-        return np.clip(v * 0.5 + 0.5, 0, 1)
-
-    def _tick(self):
-        self._t += 1.0 / self.fps
-        self.update()
-
-    def _record_frame_cost(self, cost):
-        if not (self._auto_degrade and HAS_NUMPY):
-            return
-        self._frame_costs.append(cost)
-        if len(self._frame_costs) >= 40:
-            avg = sum(self._frame_costs) / len(self._frame_costs)
-            self._frame_costs.clear()
-            budget = 1.0 / max(self._target_fps, 1)
-            if avg > budget * 0.85:
-                if self.quality == "high":
-                    self.set_quality("medium")
-                    self._degraded = True
-                    log_message("极光背景检测到性能压力，画质已自动降为中", "INFO")
-                elif self.quality == "medium":
-                    self.set_quality("low")
-                    self._degraded = True
-                    log_message("极光背景检测到性能压力，画质已自动降为低", "INFO")
-                elif self.fps > max(20, int(self._target_fps * 0.6)):
-                    self.fps = max(20, int(self._target_fps * 0.6))
-                    self._degraded = True
-                    self.timer.start(1000 // max(self.fps, 15))
-                    log_message(f"极光背景检测到性能压力，帧率已自动降为 {self.fps}", "INFO")
-            elif self._degraded and avg < budget * 0.5:
-                if self.fps < self._target_fps:
-                    self.fps = self._target_fps
-                    self._degraded = False
-                    self.timer.start(1000 // max(self.fps, 15))
-                    log_message("极光背景性能恢复，帧率已还原", "INFO")
-                elif self.quality == "low":
-                    self.set_quality("medium")
-                    log_message("极光背景性能恢复，画质已升为中", "INFO")
-                elif self.quality == "medium":
-                    self.set_quality("high")
-                    self._degraded = False
-                    log_message("极光背景性能恢复，画质已升为高", "INFO")
-
-    def paintEvent(self, event):
-        frame_start = time.perf_counter() if self._auto_degrade else 0
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        if self.radius > 0:
-            path = QPainterPath()
-            path.addRoundedRect(QRectF(self.rect()), self.radius, self.radius)
-            painter.setClipPath(path)
-        w, h = self.width(), self.height()
-        if w <= 0 or h <= 0:
-            return
-        if HAS_NUMPY:
-            self._paint_numpy(painter, w, h)
-        else:
-            self._paint_fallback(painter, w, h)
-        if self._auto_degrade:
-            self._record_frame_cost(time.perf_counter() - frame_start)
-
-    def _paint_numpy(self, painter, w, h):
-        rw, rh, scale, X, Y = self._ensure_cache(w, h)
-        t = self._t
-        r_au, g_au, b_au, intensity = self._render_aurora_3d(X, Y, t)
-
-        sky_r = 1.5 + Y * 4.0
-        sky_g = 2.0 + Y * 5.5
-        sky_b = 5.0 + Y * 8.0
-
-        horizon = 0.68
-        horizon_glow = np.clip(1.0 - np.abs(Y - horizon) * 5.0, 0.0, 1.0) * 14.0
-
-        glow_intensity = intensity / 1.8
-        bloom = glow_intensity * 0.5
-        final_r = sky_r + r_au * 0.9 + bloom * 24 + horizon_glow * 0.4
-        final_g = sky_g + g_au * 0.9 + bloom * 30 + horizon_glow
-        final_b = sky_b + b_au * 0.9 + bloom * 18 + horizon_glow * 0.5
-
-        height_above = np.clip(horizon - Y, 0, horizon) / horizon
-        fog = np.clip(height_above * 2.5, 0, 1)
-        final_r = final_r * (0.6 + 0.4 * fog)
-        final_g = final_g * (0.6 + 0.4 * fog)
-        final_b = final_b * (0.6 + 0.4 * fog)
-        final_r = np.where(Y < 0.5, final_r * 0.7, final_r)
-        final_g = np.where(Y < 0.5, final_g * 0.7, final_g)
-        final_b = np.where(Y < 0.5, final_b * 0.7, final_b)
-
-        arr = np.dstack([final_r, final_g, final_b])
-        arr = np.clip(arr, 0, 255).astype(np.uint8)
-        arr = np.ascontiguousarray(arr)
-        img = QImage(arr.data, rw, rh, 3 * rw, QImage.Format.Format_RGB888).copy()
-        painter.drawImage(self.rect(), img)
-
-        self._paint_stars(painter, w, h)
-        self._paint_mountains(painter, w, h)
-
-    def _paint_stars(self, painter, w, h):
-        painter.setPen(Qt.PenStyle.NoPen)
-        horizon_y = 0.66 * h
-        for s in self._stars:
-            sx = s["x"] * w
-            sy = s["y"] * h
-            if sy > horizon_y:
-                continue
-            bright = 0.5 + 0.5 * math.sin(self._t * s["speed"] + s["twinkle"])
-            alpha = int(90 + 165 * bright)
-            painter.setBrush(QColor(230, 240, 255, alpha))
-            painter.drawEllipse(QRectF(sx - s["size"]/2, sy - s["size"]/2, s["size"], s["size"]))
-            if bright > 0.85 and s["size"] > 1.3:
-                painter.setBrush(QColor(200, 220, 255, int(alpha * 0.25)))
-                painter.drawEllipse(QRectF(sx - s["size"]*1.8, sy - s["size"]*1.8, s["size"]*3.6, s["size"]*3.6))
-
-    def _paint_mountains(self, painter, w, h):
-        painter.setPen(Qt.PenStyle.NoPen)
-        colors = [QColor(2, 4, 14, 235), QColor(4, 6, 18, 215), QColor(6, 8, 24, 195)]
-        for li, pts in enumerate(self._mountains):
-            painter.setBrush(colors[li])
-            path = QPainterPath()
-            path.moveTo(0, h)
-            for x, y in pts:
-                path.lineTo(x * w, y * h)
-            path.lineTo(w, h)
-            path.closeSubpath()
-            painter.drawPath(path)
-
-    def _paint_fallback(self, painter, w, h):
-        grad = QLinearGradient(0, 0, 0, h)
-        grad.setColorAt(0.0, QColor(2, 3, 8))
-        grad.setColorAt(0.55, QColor(4, 6, 16))
-        grad.setColorAt(0.78, QColor(8, 12, 26))
-        grad.setColorAt(1.0, QColor(3, 4, 10))
-        painter.fillRect(self.rect(), grad)
-        self._paint_aurora_curtains(painter, w, h)
-        self._paint_stars(painter, w, h)
-        self._paint_mountains(painter, w, h)
-
-    def _paint_aurora_curtains(self, painter, w, h):
-        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Plus)
-        bands = [
-            (0.30, 0.10, 0.42, 0.52, 70, 255, 150),
-            (0.52, 0.16, 0.38, 0.44, 60, 200, 255),
-            (0.68, 0.08, 0.46, 0.36, 150, 90, 255),
-            (0.44, 0.22, 0.34, 0.40, 255, 110, 170),
-        ]
-        strips = {"ultra": 84, "high": 64, "medium": 48, "low": 36}.get(self.quality, 64)
-        for band_idx, (cx_ratio, top_ratio, fade_ratio, width_ratio, r, g, b) in enumerate(bands):
-            phase = self._t * (0.10 + band_idx * 0.035) + band_idx * 1.9
-            breath = 0.72 + 0.28 * math.sin(self._t * 0.35 + band_idx * 1.3)
-            band_w = w * width_ratio
-            x0 = w * cx_ratio - band_w / 2
-            top = h * top_ratio
-            bottom = h * (top_ratio + fade_ratio)
-            strip_w = band_w / strips
-            for i in range(strips):
-                fx = i / (strips - 1)
-                x = x0 + fx * band_w
-                ray = 0.55 + 0.45 * math.sin(fx * math.pi * (3 + band_idx) + phase
-                                             + math.sin(fx * 9.0 + phase * 1.7) * 1.2)
-                top_y = top + math.sin(fx * 5.0 + phase * 0.8) * h * 0.035
-                ray_h = (bottom - top_y) * (0.55 + 0.45 * math.sin(fx * 7.0 - phase * 1.2))
-                alpha = int(30 * ray * breath)
-                if alpha <= 1:
-                    continue
-                gcol = QLinearGradient(x, top_y, x, top_y + ray_h)
-                gcol.setColorAt(0.0, QColor(r, g, b, alpha))
-                gcol.setColorAt(0.5, QColor(int(r * 0.35), int(g * 0.85), int(b * 0.55), int(alpha * 0.72)))
-                gcol.setColorAt(1.0, QColor(0, 45, 32, 0))
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QBrush(gcol))
-                painter.drawRect(QRectF(x, top_y, strip_w + 1.2, ray_h))
-        horizon_grad = QLinearGradient(0, h * 0.55, 0, h * 0.78)
-        horizon_grad.setColorAt(0.0, QColor(0, 60, 45, 0))
-        horizon_grad.setColorAt(0.6, QColor(0, 70, 55, 26))
-        horizon_grad.setColorAt(1.0, QColor(0, 40, 30, 0))
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QBrush(horizon_grad))
-        painter.drawRect(QRectF(0, h * 0.55, w, h * 0.23))
-        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
-
-
-class SkyBackgroundWidget(QWidget):
-    """清晨天空背景 - 钴蓝渐变月白 + 薄卷云 + 丁达尔光痕 + 蜂蜜色微光"""
-    def __init__(self, parent=None, radius=0):
-        super().__init__(parent)
-        self.radius = radius
-        self.fps = 30
-        self.quality = "high"
-        self._t = 0.0
-        self._clouds = []
-        self._god_rays = []
-        self._cache = None
-        self._frame_costs = []
-        self._auto_degrade = True
-        self._target_fps = 30
-        self._degraded = False
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
-        self.timer = QTimer(self)
-        self.timer.setTimerType(Qt.TimerType.PreciseTimer)
-        self.timer.timeout.connect(self._tick)
-        self._init_clouds()
-        self._init_god_rays()
-        self.set_fps(30)
-
-    def set_radius(self, radius):
-        self.radius = max(0, int(radius))
-        self.update()
-
-    def set_fps(self, fps):
-        self._target_fps = max(15, int(fps))
-        if not self._degraded:
-            self.fps = self._target_fps
-        self.timer.start(1000 // max(self.fps, 15))
-
-    def set_quality(self, quality):
-        self.quality = quality
-        self._cache = None
-        self._init_clouds()
-        self._frame_costs.clear()
-        self._degraded = False
-
-    def _scale_factor(self):
-        if self.quality == "ultra":
-            return 2
-        if self.quality == "high":
-            return 3
-        if self.quality == "medium":
-            return 4
-        return 6
-
-    def _init_clouds(self):
-        count = 5 if self.quality == "ultra" else (4 if self.quality == "high" else (3 if self.quality == "medium" else 2))
-        self._clouds = []
-        layers = [(0.68, 0.42, 0.018), (0.52, 0.50, 0.014), (0.38, 0.58, 0.010), (0.26, 0.70, 0.006)]
-        for i in range(min(count, len(layers))):
-            alpha, base_y, speed = layers[i]
-            self._clouds.append({
-                "alpha": alpha, "base_y": base_y, "speed": speed,
-                "seed": random.random() * 100,
-                "scale": 3.0 + i * 1.5,
-                "y_offset": random.uniform(-0.05, 0.05)
-            })
-
-    def _init_god_rays(self):
-        sun_x = 0.72
-        self._god_rays = []
-        n_rays = 8
-        spread = 0.62
-        half = (n_rays - 1) / 2.0
-        for i in range(n_rays):
-            fi = float(i) - half
-            angle = -1.5708 + fi * (spread / half)
-            self._god_rays.append({
-                "x": sun_x, "angle": angle, "phase": i * 1.7,
-                "width": 0.010,
-            })
-
-    def _ensure_cache(self, w, h):
-        scale = self._scale_factor()
-        rw = max(2, w // scale)
-        rh = max(2, h // scale)
-        if self._cache and self._cache[0] == rw and self._cache[1] == rh:
-            return self._cache
-        xs = np.linspace(0.0, 1.0, rw, dtype=np.float32)
-        ys = np.linspace(0.0, 1.0, rh, dtype=np.float32)
-        X, Y = np.meshgrid(xs, ys)
-        Xs, Ys = X[::2, ::2], Y[::2, ::2]
-        seg = np.clip(Y / 0.5, 0, 1)
-        seg = seg * seg * (3 - 2 * seg)
-        seg2 = np.clip((Y - 0.5) / 0.5, 0, 1)
-        seg2 = seg2 * seg2 * (3 - 2 * seg2)
-        base_r = 56 + seg * (148 - 56)
-        base_r = base_r + seg2 * (235 - base_r)
-        base_g = 92 + seg * (189 - 92)
-        base_g = base_g + seg2 * (224 - base_g)
-        base_b = 158 + seg * (235 - 158)
-        base_b = base_b + seg2 * (209 - base_b)
-        dream_haze = np.exp(-(np.maximum(0, Y - 0.55)) ** 1.5 * 3.0) * 0.15
-        base_r = base_r + 242 * dream_haze
-        base_g = base_g + 204 * dream_haze
-        base_b = base_b + 217 * dream_haze
-        low_haze = np.exp(-(np.maximum(0, 0.45 - Y)) ** 1.5 * 4.0) * 0.10
-        base_r = base_r + 204 * low_haze
-        base_g = base_g + 217 * low_haze
-        base_b = base_b + 255 * low_haze
-        sun_x, sun_y = 0.72, 0.82
-        sun_glow_r = np.exp(-((X - sun_x) ** 2 + (Y - sun_y) ** 2) * 180.0) * 0.35
-        sun_glow_far = np.exp(-((X - sun_x) ** 2 + (Y - sun_y) ** 2) * 40.0) * 0.12
-        base_r = base_r + 255 * sun_glow_r + 255 * sun_glow_far
-        base_g = base_g + 235 * sun_glow_r + 217 * sun_glow_far
-        base_b = base_b + 199 * sun_glow_r + 179 * sun_glow_far
-        horizon_glow = np.exp(-(Y - 0.85) ** 2 / 0.005) * 30.0
-        base_r = base_r + horizon_glow * 0.7
-        base_g = base_g + horizon_glow * 0.55
-        base_b = base_b + horizon_glow * 0.35
-        sun_dx = sun_x - X
-        sun_dy = sun_y - Y
-        sun_dnorm = np.sqrt(sun_dx ** 2 + sun_dy ** 2 + 0.16) + 1e-6
-        st = {
-            "base_r": base_r, "base_g": base_g, "base_b": base_b,
-            "light_dx": sun_dx / sun_dnorm, "light_dy": sun_dy / sun_dnorm,
-            "light_dz": 0.4 / sun_dnorm,
-            "sun_factor": np.exp(-((X - sun_x) ** 2 + (Y - sun_y) ** 2) * 8.0),
-            "bottom_mask": np.clip((Y - 0.75) * 4.0, 0, 1),
-            "Xs": Xs, "Ys": Ys,
-        }
-        self._cache = (rw, rh, scale, X, Y, st)
-        return self._cache
-
-    def _fbm_cloud(self, X, Y, t, seed, scale):
-        v = 0.5 * np.sin(X * scale + seed + t * 0.05) * np.cos(Y * scale * 0.7 + seed)
-        v += 0.25 * np.sin(X * scale * 2.1 + seed * 1.3 + t * 0.04) * np.cos(Y * scale * 1.5 + seed)
-        v += 0.125 * np.sin(X * scale * 4.3 + seed * 2.1 + t * 0.03) * np.cos(Y * scale * 3.0 + seed)
-        v += 0.06 * np.sin(X * scale * 8.5 + seed * 3.7 + t * 0.02) * np.cos(Y * scale * 6.0 + seed)
-        return np.clip(v * 0.5 + 0.5, 0, 1)
-
-    def _cloud_density_at(self, X, Y, t):
-        n0 = self._fbm_cloud((X - (t * 0.012) % 1.0) % 1.0, Y, t, 0.0, 3.0)
-        d0 = np.clip((n0 - 0.58) * 4.5, 0, 1) * 0.55
-        n1 = self._fbm_cloud((X - (t * 0.009) % 1.0) % 1.0, Y, t, 13.7, 4.5)
-        d1 = np.clip((n1 - 0.58) * 4.5, 0, 1) * 0.38
-        return np.clip(d0 + d1, 0, 1)
-
-    def _render_sky(self, X, Y, st, t):
-        final_r = st["base_r"].copy()
-        final_g = st["base_g"].copy()
-        final_b = st["base_b"].copy()
-        rh, rw = X.shape
-        n_clouds = max(len(self._clouds), 1)
-        sun_x = 0.72
-        sun_y = 0.82
-        light_dx = st["light_dx"]
-        light_dy = st["light_dy"]
-        light_dz = st["light_dz"]
-        sun_factor = st["sun_factor"]
-        cloud_cover = np.zeros_like(X)
-        for idx, c in enumerate(self._clouds):
-            drift = (t * c["speed"]) % 1.0
-            base_y = c["base_y"]
-            y_fade = np.clip(1.0 - np.abs(Y - base_y) / 0.18, 0, 1)
-            def _dens_at(xxs, yys):
-                cn = self._fbm_cloud((xxs - drift) % 1.0, yys + c["y_offset"], t, c["seed"], c["scale"])
-                return np.clip((cn - 0.62) * 5.5, 0, 1) * y_fade
-            dissolve = 0.7 + 0.3 * np.sin(t * 0.08 + c["seed"])
-            dens = _dens_at(X, Y) * dissolve
-            if dens.max() < 0.02:
-                continue
-            dX_ = _dens_at(X + 0.012, Y) * dissolve
-            dY_ = _dens_at(X, Y + 0.012) * dissolve
-            grad_x = (dens - dX_) * 40.0
-            grad_y = (dens - dY_) * 40.0
-            nlen = np.sqrt(grad_x ** 2 + grad_y ** 2 + 1.0) + 1e-6
-            nx = -grad_x / nlen
-            ny = -grad_y / nlen
-            nz = 1.0 / nlen
-            diff = np.maximum(0, nx * light_dx + ny * light_dy + nz * light_dz)
-            diff = diff * 0.7 + 0.3
-            rim = (1.0 - np.clip(nz, 0, 1)) ** 2
-            lit_r = 275.0 * diff + 255.0 * rim * sun_factor * 0.5
-            lit_g = 265.0 * diff + 242.0 * rim * sun_factor * 0.5
-            lit_b = 245.0 * diff + 217.0 * rim * sun_factor * 0.5
-            thickness = dens * 1.6
-            self_shadow = np.exp(-thickness * 0.9)
-            amb_r, amb_g, amb_b = 148.0, 158.0, 179.0
-            cloud_r = amb_r + (lit_r - amb_r) * (0.60 + 0.40 * self_shadow)
-            cloud_g = amb_g + (lit_g - amb_g) * (0.60 + 0.40 * self_shadow)
-            cloud_b = amb_b + (lit_b - amb_b) * (0.60 + 0.40 * self_shadow)
-            h = np.clip((Y - (base_y - 0.09)) / 0.18, 0, 1)
-            cloud_r = cloud_r * (0.90 + 0.14 * h)
-            cloud_g = cloud_g * (0.90 + 0.14 * h)
-            cloud_b = cloud_b * (0.90 + 0.14 * h)
-            persp = idx / max(n_clouds - 1, 1)
-            cloud_r = cloud_r * (1 - persp * 0.25) + 235 * persp * 0.25
-            cloud_g = cloud_g * (1 - persp * 0.25) + 237 * persp * 0.25
-            cloud_b = cloud_b * (1 - persp * 0.25) + 242 * persp * 0.25
-            alpha = np.clip(c["alpha"] * dens, 0, 1)
-            final_r = final_r * (1 - alpha) + cloud_r * alpha
-            final_g = final_g * (1 - alpha) + cloud_g * alpha
-            final_b = final_b * (1 - alpha) + cloud_b * alpha
-            cloud_cover = np.clip(cloud_cover + alpha, 0, 1)
-
-        Xs = st["Xs"]
-        Ys = st["Ys"]
-        for ray in self._god_rays:
-            ray_phase = t * 0.2 + ray["phase"]
-            flicker = 0.55 + 0.45 * np.sin(ray_phase * 0.4)
-            if flicker < 0.18:
-                continue
-            ca = np.cos(ray["angle"])
-            sa = np.sin(ray["angle"])
-            dx = X - sun_x
-            dy = Y - sun_y
-            along = dx * ca + dy * sa
-            perp = np.abs(dx * sa - dy * ca)
-            ray_width = 0.006 + np.maximum(along, 0.0) * 0.028
-            ray_mask = np.exp(-(perp ** 2) / (2 * ray_width ** 2))
-            dxs = Xs - sun_x
-            dys = Ys - sun_y
-            alongs = dxs * ca + dys * sa
-            ray_occ_s = np.zeros_like(Xs)
-            for s in range(1, 4):
-                ft = s / 3.0
-                sp_x = sun_x + ca * (alongs * ft)
-                sp_y = sun_y + sa * (alongs * ft)
-                ray_occ_s = ray_occ_s + self._cloud_density_at(sp_x, sp_y, t)
-            ray_occ_s = np.clip(1.0 - ray_occ_s / 3.0 * 1.3, 0.0, 1.0)
-            ray_occ = np.repeat(np.repeat(ray_occ_s, 2, axis=0), 2, axis=1)[:rh, :rw]
-            along_pos = np.maximum(along, 0.0)
-            len_fade = np.clip(along_pos * 4.5, 0.0, 1.0) * np.clip(1.0 - along_pos * 0.95, 0.0, 1.0)
-            ray_mask = ray_mask * len_fade * flicker * ray_occ * 0.42
-            atten = (1.0 - cloud_cover * 0.4)
-            final_r = final_r + (255 - final_r) * ray_mask * 0.50 * atten
-            final_g = final_g + (247 - final_g) * ray_mask * 0.50 * atten
-            final_b = final_b + (230 - final_b) * ray_mask * 0.50 * atten
-
-        bottom_mask = st["bottom_mask"]
-
-        honey_phase = t * 0.15
-        honey_pulse = 0.5 + 0.5 * np.sin(honey_phase)
-        honey_intensity = honey_pulse * bottom_mask * 0.25
-        final_r = final_r + (255 - final_r) * honey_intensity
-        final_g = final_g + (237 - final_g) * honey_intensity
-        final_b = final_b + (209 - final_b) * honey_intensity
-
-        fog_noise_s = self._fbm_cloud(Xs, Ys, t, 7.7, 1.5)
-        fog_noise = np.repeat(np.repeat(fog_noise_s, 2, axis=0), 2, axis=1)[:rh, :rw]
-        fog_mask = bottom_mask * np.clip((fog_noise - 0.4) * 1.5, 0, 1) * 0.2
-        final_r = final_r * (1 - fog_mask) + 235 * fog_mask
-        final_g = final_g * (1 - fog_mask) + 230 * fog_mask
-        final_b = final_b * (1 - fog_mask) + 224 * fog_mask
-
-        return final_r, final_g, final_b
-
-    def _tick(self):
-        self._t += 1.0 / self.fps
-        self.update()
-
-    def _record_frame_cost(self, cost):
-        if not (self._auto_degrade and HAS_NUMPY):
-            return
-        self._frame_costs.append(cost)
-        if len(self._frame_costs) >= 40:
-            avg = sum(self._frame_costs) / len(self._frame_costs)
-            self._frame_costs.clear()
-            budget = 1.0 / max(self._target_fps, 1)
-            if avg > budget * 0.85:
-                if self.quality == "high":
-                    self.set_quality("medium")
-                    self._degraded = True
-                    log_message("天空背景检测到性能压力，画质已自动降为中", "INFO")
-                elif self.quality == "medium":
-                    self.set_quality("low")
-                    self._degraded = True
-                    log_message("天空背景检测到性能压力，画质已自动降为低", "INFO")
-                elif self.fps > max(20, int(self._target_fps * 0.6)):
-                    self.fps = max(20, int(self._target_fps * 0.6))
-                    self._degraded = True
-                    self.timer.start(1000 // max(self.fps, 15))
-                    log_message(f"天空背景检测到性能压力，帧率已自动降为 {self.fps}", "INFO")
-            elif self._degraded and avg < budget * 0.5:
-                if self.fps < self._target_fps:
-                    self.fps = self._target_fps
-                    self._degraded = False
-                    self.timer.start(1000 // max(self.fps, 15))
-                    log_message("天空背景性能恢复，帧率已还原", "INFO")
-                elif self.quality == "low":
-                    self.set_quality("medium")
-                    log_message("天空背景性能恢复，画质已升为中", "INFO")
-                elif self.quality == "medium":
-                    self.set_quality("high")
-                    self._degraded = False
-                    log_message("天空背景性能恢复，画质已升为高", "INFO")
-
-    def paintEvent(self, event):
-        frame_start = time.perf_counter() if self._auto_degrade else 0
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        if self.radius > 0:
-            path = QPainterPath()
-            path.addRoundedRect(QRectF(self.rect()), self.radius, self.radius)
-            painter.setClipPath(path)
-        w, h = self.width(), self.height()
-        if w <= 0 or h <= 0:
-            return
-        if HAS_NUMPY:
-            self._paint_numpy(painter, w, h)
-        else:
-            self._paint_fallback(painter, w, h)
-        if self._auto_degrade:
-            self._record_frame_cost(time.perf_counter() - frame_start)
-
-    def _paint_numpy(self, painter, w, h):
-        rw, rh, scale, X, Y, st = self._ensure_cache(w, h)
-        t = self._t
-        r_s, g_s, b_s = self._render_sky(X, Y, st, t)
-        arr = np.dstack([r_s, g_s, b_s])
-        arr = np.clip(arr, 0, 255).astype(np.uint8)
-        arr = np.ascontiguousarray(arr)
-        img = QImage(arr.data, rw, rh, 3 * rw, QImage.Format.Format_RGB888).copy()
-        painter.drawImage(self.rect(), img)
-
-    def _paint_fallback(self, painter, w, h):
-        grad = QLinearGradient(0, 0, 0, h)
-        grad.setColorAt(0.0, QColor(60, 110, 180))
-        grad.setColorAt(0.5, QColor(120, 170, 210))
-        grad.setColorAt(1.0, QColor(220, 230, 240))
-        painter.fillRect(self.rect(), grad)
-        for c in self._clouds:
-            drift = (self._t * c["speed"] * w) % w
-            cx = (w * 0.5 + drift) % w
-            cy = c["base_y"] * h + c["y_offset"] * h
-            alpha = int(c["alpha"] * 180)
-            painter.setBrush(QColor(250, 245, 240, alpha))
-            painter.setPen(Qt.PenStyle.NoPen)
-            for i in range(5):
-                px = cx + (i - 2) * 30
-                painter.drawEllipse(QRectF(px % w - 40, cy - 8, 80, 16))
-        for ray in self._god_rays:
-            flicker = 0.5 + 0.5 * math.sin(self._t * 0.2 + ray["phase"])
-            if flicker < 0.3:
-                continue
-            alpha = int(flicker * 40)
-            painter.setBrush(QColor(255, 250, 240, alpha))
-            ca = math.cos(ray["angle"])
-            sa = math.sin(ray["angle"])
-            step = max(w, h) * 0.045
-            for i in range(18):
-                dist = i * step
-                px = ray["x"] * w + ca * dist
-                py = 0.82 * h + sa * dist
-                painter.drawEllipse(QRectF(px - 3, py - 3, 6, 6))
-
-
-if HAS_OPENGL:
-    _GPU_CAP_CACHE = None
-
-    def _detect_gpu_capability():
-        global _GPU_CAP_CACHE
-        if _GPU_CAP_CACHE is not None:
-            return _GPU_CAP_CACHE
-        vendor, renderer, gl_ver, capable, reason = "未知", "未知", "", True, "未检测（视为兼容）"
         try:
-            fmt = QSurfaceFormat()
-            fmt.setVersion(3, 3)
-            fmt.setProfile(QSurfaceFormat.OpenGLContextProfile.CompatibilityProfile)
-            off = QOffscreenSurface()
-            off.setFormat(fmt)
-            off.create()
-            ctx = QOpenGLContext()
-            ctx.setFormat(fmt)
-            if ctx.create() and ctx.makeCurrent(off):
-                f = None
-                try:
-                    f = QOpenGLVersionFunctionsFactory.get(QOpenGLVersionProfile(fmt), ctx)
-                    if f is not None:
-                        f.initializeOpenGLFunctions()
-                except Exception:
-                    f = None
-                if f is None and HAS_OPENGL_41:
-                    try:
-                        f = QOpenGLFunctions_4_1_Core()
-                        f.initializeOpenGLFunctions()
-                    except Exception:
-                        f = None
-                if f is None:
-                    try:
-                        f = ctx.functions()
-                        f.initializeOpenGLFunctions()
-                    except Exception:
-                        f = None
-                if f is not None:
-                    try:
-                        v = f.glGetString(0x1F00)
-                        vendor = v if isinstance(v, str) else str(v, encoding='utf-8', errors='ignore') if v else "未知"
-                    except Exception:
-                        pass
-                    try:
-                        r = f.glGetString(0x1F01)
-                        renderer = r if isinstance(r, str) else str(r, encoding='utf-8', errors='ignore') if r else "未知"
-                    except Exception:
-                        pass
-                    try:
-                        g = f.glGetString(0x1F02)
-                        gl_ver = g if isinstance(g, str) else str(g, encoding='utf-8', errors='ignore') if g else ""
-                    except Exception:
-                        pass
-                ctx.doneCurrent()
-                low = renderer.lower()
-                sw_kw = ["microsoft", "llvmpipe", "softpipe", "swiftshader", "software", "gdi", "d3d11"]
-                if any(k in low for k in sw_kw):
-                    capable, reason = False, f"检测到软件渲染器 ({renderer})"
-                elif "nvidia" in low or "geforce" in low or "quadro" in low or "rtx" in low or "gtx" in low:
-                    capable, reason = True, "NVIDIA 显卡，OpenGL 兼容性优秀"
-                elif "amd" in low or "radeon" in low or "ati " in low or "r9" in low or "rx " in low:
-                    capable, reason = True, "AMD Radeon 显卡，OpenGL 兼容性良好"
-                elif "intel" in low:
-                    capable, reason = True, "Intel 核显，已启用但复杂着色器可能性能受限"
-                elif renderer != "未知":
-                    capable, reason = True, f"未知显卡 ({renderer})，尝试启用"
-                else:
-                    capable, reason = True, "无法获取显卡信息，视为兼容"
-            else:
-                capable, reason = True, "无法创建 OpenGL 上下文，视为兼容（实际渲染时再判断）"
-        except Exception as e:
-            capable, reason = True, f"GPU 检测异常: {e}（视为兼容，实际渲染时再判断）"
-        _GPU_CAP_CACHE = (vendor, renderer, gl_ver, capable, reason)
-        log_message(f"GPU 能力检测: vendor={vendor}, renderer={renderer}, gl={gl_ver}, capable={capable}, reason={reason}", "INFO")
-        return _GPU_CAP_CACHE
+            f = int(fps or 30)
+        except (TypeError, ValueError):
+            f = 30
+        self.fps = max(1, min(120, f))
+        self.timer.start(max(8, int(1000 / self.fps)))
 
-    def _get_gl_version_funcs(ctx):
-        versions = [
-            (3, 3, QSurfaceFormat.OpenGLContextProfile.CompatibilityProfile, "3.3 Compatibility"),
-            (4, 1, QSurfaceFormat.OpenGLContextProfile.CoreProfile, "4.1 Core"),
-            (2, 0, QSurfaceFormat.OpenGLContextProfile.NoProfile, "2.0"),
+    def set_quality(self, quality):
+        q = str(quality or "high")
+        if q != self.quality:
+            self.quality = q
+            self._bufs = {}
+            self._base_cache = None
+            self._base_key = None
+            self.update()
+
+    def set_bg_opacity(self, alpha):
+        try:
+            self.setWindowOpacity(max(0.0, min(1.0, float(alpha))))
+        except Exception:
+            pass
+
+    def set_info_mode(self, on):
+        on = bool(on)
+        if on != self.info_mode:
+            self.info_mode = on
+            self._bufs = {}
+            self.update()
+
+    def _tick(self):
+        dt = self._elapsed.restart() / 1000.0
+        self._t += max(0.0, min(0.25, dt))
+        self.update()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._elapsed.restart()
+        if not self.timer.isActive():
+            self.timer.start(max(8, int(1000 / max(1, self.fps))))
+
+    def hideEvent(self, event):
+        self.timer.stop()
+        super().hideEvent(event)
+
+    def resizeEvent(self, event):
+        self._bufs = {}
+        self._base_cache = None
+        self._base_key = None
+        super().resizeEvent(event)
+
+    def _render_base(self, p, w, h, dark):
+        return
+
+    def _paint_scene(self, p, w, h, dark, t):
+        return
+
+    def paintEvent(self, event):
+        w, h = self.width(), self.height()
+        if w <= 0 or h <= 0:
+            return
+        dark = widget_is_dark(self)
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        key = (int(w), int(h), bool(dark), self.quality, self.radius, int(round(dpr * 100)))
+        if self._base_cache is None or self._base_key != key:
+            img = QImage(int(round(w * dpr)), int(round(h * dpr)), QImage.Format.Format_ARGB32_Premultiplied)
+            img.setDevicePixelRatio(dpr)
+            img.fill(Qt.GlobalColor.transparent)
+            bp = QPainter(img)
+            bp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            self._render_base(bp, w, h, dark)
+            bp.end()
+            self._base_cache = img
+            self._base_key = key
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        if self.radius > 0:
+            clip = QPainterPath()
+            clip.addRoundedRect(QRectF(0.0, 0.0, float(w), float(h)), float(self.radius), float(self.radius))
+            p.setClipPath(clip)
+        p.drawImage(0, 0, self._base_cache)
+        self._paint_scene(p, w, h, dark, self._t)
+        p.end()
+
+
+class InkFlowBackgroundWidget(_BuiltinFlowBg):
+    def __init__(self, parent=None, radius=0):
+        super().__init__(parent, radius)
+        self.timer.stop()
+
+    def set_fps(self, fps):
+        try:
+            self.fps = max(1, min(120, int(fps or 30)))
+        except (TypeError, ValueError):
+            self.fps = 30
+        if self.timer.isActive():
+            self.timer.stop()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.timer.stop()
+
+    def _tick(self):
+        return
+
+    def _render_base(self, p, w, h, dark):
+        pal = _INK_PALETTES[bool(dark)]
+        m = float(min(w, h))
+        g = QLinearGradient(QPointF(0.0, 0.0), QPointF(w * 0.85, float(h)))
+        g.setColorAt(0.0, QColor(pal["paperA"]))
+        g.setColorAt(0.55, QColor(pal["paperB"]))
+        g.setColorAt(1.0, QColor(pal["paperC"]))
+        p.fillRect(QRectF(0.0, 0.0, float(w), float(h)), QBrush(g))
+        pm = _ink_image(dark)
+        if not pm.isNull():
+            pm_w = max(1, pm.width())
+            pm_h = max(1, pm.height())
+            scale = max(w / float(pm_w), h / float(pm_h))
+            dw = pm_w * scale
+            dh = pm_h * scale
+            dx = (w - dw) * 0.5
+            dy = (h - dh) * 0.5
+            p.save()
+            p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            p.drawPixmap(QRectF(dx, dy, dw, dh), pm, QRectF(pm.rect()))
+            p.restore()
+        seal = _ink_seal(dark)
+        ss = m * 0.115
+        p.drawPixmap(QRectF(w - ss - m * 0.055, h - ss - m * 0.055, ss, ss), seal, QRectF(seal.rect()))
+        vg = QRadialGradient(QPointF(w * 0.5, h * 0.5), max(w, h) * 0.8)
+        vg.setColorAt(0.0, QColor(0, 0, 0, 0))
+        vc = QColor(pal["paperB"]).darker(160)
+        vc.setAlphaF(0.20 if dark else 0.14)
+        vg.setColorAt(1.0, vc)
+        p.fillRect(QRectF(0.0, 0.0, float(w), float(h)), QBrush(vg))
+        p.save()
+        p.setOpacity(0.65 if dark else 0.55)
+        p.drawTiledPixmap(0, 0, w, h, _flow_grain())
+        p.restore()
+
+    def _paint_scene(self, p, w, h, dark, t):
+        return
+
+
+class PrismGlassBackgroundWidget(_BuiltinFlowBg):
+    def _render_base(self, p, w, h, dark):
+        pal = _PRISM_PALETTES[bool(dark)]
+        g = QLinearGradient(QPointF(0.0, 0.0), QPointF(w * 0.8, float(h)))
+        g.setColorAt(0.0, QColor(pal["bgA"]))
+        g.setColorAt(1.0, QColor(pal["bgB"]))
+        p.fillRect(QRectF(0.0, 0.0, float(w), float(h)), QBrush(g))
+        pool = QRadialGradient(QPointF(w * 0.52, h * 0.62), max(w, h) * 0.55)
+        pc = QColor(pal["pool"])
+        pc.setAlphaF(pal["poolAlpha"])
+        pool.setColorAt(0.0, pc)
+        pool.setColorAt(1.0, QColor(pc.red(), pc.green(), pc.blue(), 0))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(pool))
+        p.drawEllipse(QPointF(w * 0.52, h * 0.62), max(w, h) * 0.55, max(w, h) * 0.45)
+        vg = QRadialGradient(QPointF(w * 0.5, h * 0.48), max(w, h) * 0.8)
+        vg.setColorAt(0.0, QColor(0, 0, 0, 0))
+        vc = QColor(pal["vignette"])
+        vc.setAlphaF(pal["vignetteA"])
+        vg.setColorAt(1.0, vc)
+        p.fillRect(QRectF(0.0, 0.0, float(w), float(h)), QBrush(vg))
+        p.save()
+        p.setOpacity(pal["grainAlpha"] * 0.8)
+        p.drawTiledPixmap(0, 0, w, h, _flow_grain())
+        p.restore()
+
+    def _spec_buffer(self, w, h, scale):
+        key = (int(w), int(h), round(float(scale), 3))
+        item = self._bufs.get("prism_spec")
+        if item is not None and item[0] == key:
+            return item[1]
+        bw = max(32, int(round(w * scale)))
+        bh = max(32, int(round(h * scale)))
+        img = QImage(bw, bh, QImage.Format.Format_ARGB32_Premultiplied)
+        img.fill(Qt.GlobalColor.transparent)
+        self._bufs["prism_spec"] = (key, img)
+        return img
+
+    def _paint_scene(self, p, w, h, dark, t):
+        pal = _PRISM_PALETTES[bool(dark)]
+        m = float(min(w, h))
+        g = _prism_geom(t, w, h)
+        A = g["A"]
+        B = g["B"]
+        C = g["C"]
+        AD = g["AD"]
+        BD = g["BD"]
+        CD = g["CD"]
+        E = g["E"]
+        X = g["X"]
+        cx = (B[0] + C[0]) * 0.5
+        cy = max(B[1], C[1]) + 0.035 * h
+        sh = QRadialGradient(QPointF(cx, cy), m * 0.30)
+        sc = QColor("#000000")
+        sc.setAlphaF(pal["shadowAlpha"])
+        sh.setColorAt(0.0, sc)
+        sh.setColorAt(1.0, QColor(0, 0, 0, 0))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(sh))
+        p.drawEllipse(QPointF(cx, cy), m * 0.30, m * 0.075)
+        scale = {"ultra": 0.42, "high": 0.34, "medium": 0.26, "low": 0.18}.get(self.quality, 0.34)
+        buf = self._spec_buffer(w, h, scale)
+        buf.fill(Qt.GlobalColor.transparent)
+        sp = QPainter(buf)
+        sp.scale(scale, scale)
+        sp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        fan_n = {"ultra": 28, "high": 18, "medium": 12, "low": 8}.get(self.quality, 18)
+        a_start = -0.22 + 0.02 * math.sin(t * 0.13)
+        a_end = 0.56 + 0.02 * math.sin(t * 0.11 + 0.8)
+        reach = max(w, h) * 1.05
+        for i in range(fan_n):
+            k0 = i / float(fan_n)
+            k1 = (i + 1) / float(fan_n)
+            a0 = a_start + (a_end - a_start) * k0
+            a1 = a_start + (a_end - a_start) * k1
+            rgb = _spec_color(pal, (k0 + k1) * 0.5)
+            c = QColor(rgb[0], rgb[1], rgb[2])
+            c.setAlphaF(pal["spectrumAlpha"] * (0.55 + 0.45 * math.sin(math.pi * (k0 + k1) * 0.5)) * (0.72 if not dark else 0.90))
+            sp.setPen(Qt.PenStyle.NoPen)
+            sp.setBrush(c)
+            sp.drawPolygon(QPolygonF([
+                QPointF(X[0], X[1]),
+                QPointF(X[0] + math.cos(a0) * reach, X[1] + math.sin(a0) * reach),
+                QPointF(X[0] + math.cos(a1) * reach, X[1] + math.sin(a1) * reach),
+            ]))
+        sp.end()
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        p.drawImage(QRectF(0.0, 0.0, float(w), float(h)), buf)
+        p.restore()
+        glass_top = QColor(pal["glassTop"])
+        glass_mid = QColor(pal["glassMid"])
+        glass_low = QColor(pal["glassLow"])
+
+        def poly(pts, color):
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(color)
+            p.drawPolygon(QPolygonF([QPointF(pt[0], pt[1]) for pt in pts]))
+
+        c_side = QColor(pal["edge"])
+        c_side.setAlphaF(pal["sideAlpha"])
+        poly([A, B, BD, AD], c_side)
+        c_bot = QColor(pal["edge"])
+        c_bot.setAlphaF(pal["bottomAlpha"])
+        poly([B, C, CD, BD], c_bot)
+        fg = QLinearGradient(QPointF(A[0], A[1]), QPointF((B[0] + C[0]) * 0.5, (B[1] + C[1]) * 0.5))
+        ft = QColor(glass_top)
+        ft.setAlphaF(pal["glassAlphaTop"])
+        fm = QColor(glass_mid)
+        fm.setAlphaF((pal["glassAlphaTop"] + pal["glassAlphaLow"]) * 0.5)
+        fl = QColor(glass_low)
+        fl.setAlphaF(pal["glassAlphaLow"])
+        fg.setColorAt(0.0, ft)
+        fg.setColorAt(0.55, fm)
+        fg.setColorAt(1.0, fl)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(fg))
+        p.drawPolygon(QPolygonF([QPointF(A[0], A[1]), QPointF(B[0], B[1]), QPointF(C[0], C[1])]))
+        fac = QColor(255, 255, 255)
+        fac.setAlphaF(0.14 if dark else 0.30)
+        poly([A, E, X], fac)
+        edge = QColor(pal["edge"])
+        edge.setAlphaF(pal["edgeAlpha"])
+        pen = QPen(edge, max(1.4, m * 0.0032))
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        p.setPen(pen)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPolygon(QPolygonF([QPointF(A[0], A[1]), QPointF(B[0], B[1]), QPointF(C[0], C[1])]))
+        soft = QColor(pal["edge"])
+        soft.setAlphaF(pal["edgeSoftAlpha"])
+        p.setPen(QPen(soft, max(1.0, m * 0.0020)))
+        for P0, P1 in ((A, AD), (B, BD), (C, CD), (AD, BD), (BD, CD), (AD, CD)):
+            p.drawLine(QPointF(P0[0], P0[1]), QPointF(P1[0], P1[1]))
+        p.drawLine(QPointF(E[0], E[1]), QPointF(X[0], X[1]))
+        beam = QColor(pal["beam"])
+        beam.setAlphaF(pal["beamAlpha"] * 0.55)
+        p.setPen(QPen(beam, max(2.0, m * 0.006)))
+        p.drawLine(QPointF(-0.02 * w, E[1] - 0.02 * h), QPointF(E[0], E[1]))
+        beam.setAlphaF(pal["beamAlpha"] * 0.35)
+        p.setPen(QPen(beam, max(1.6, m * 0.004)))
+        p.drawLine(QPointF(E[0], E[1]), QPointF(X[0], X[1]))
+        glint = _flow_glow(pal["beam"], 0.75, 64)
+        for P0, sz in ((A, 0.10), (B, 0.075), (C, 0.065), (X, 0.07)):
+            s = m * sz
+            p.setOpacity(0.55 if dark else 0.40)
+            p.drawPixmap(QRectF(P0[0] - s * 0.5, P0[1] - s * 0.5, s, s), glint, QRectF(glint.rect()))
+            p.setOpacity(1.0)
+        for i, col_hex in enumerate(pal["spectrum"][1:6]):
+            f = i / 4.0
+            gx = 0.46 * w + f * 0.26 * w
+            gy = 0.80 * h + 0.03 * h * math.sin(t * 0.3 + i * 1.1)
+            gs = m * (0.11 + 0.02 * math.sin(t * 0.4 + i))
+            gp = _flow_glow(col_hex, 0.55 if dark else 0.35, 64)
+            p.setOpacity(0.55 if dark else 0.40)
+            p.drawPixmap(QRectF(gx - gs * 0.5, gy - gs * 0.25, gs, gs * 0.5), gp, QRectF(gp.rect()))
+            p.setOpacity(1.0)
+        rng = random.Random(71)
+        dust_c = QColor(pal["dust"])
+        for i in range(36):
+            bx = rng.random()
+            by = rng.random()
+            sp_ = 0.4 + rng.random() * 0.8
+            ph = rng.random() * 6.28
+            x = (bx + 0.02 * math.sin(t * 0.15 * sp_ + ph)) % 1.0 * w
+            y = (by - t * 0.012 * sp_) % 1.0 * h
+            r = (0.8 + rng.random() * 1.6) * m / 720.0
+            a = (0.18 + 0.25 * (0.5 + 0.5 * math.sin(t * 0.6 * sp_ + ph))) * (0.9 if dark else 0.55)
+            c = QColor(dust_c)
+            c.setAlphaF(a)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(c)
+            p.drawEllipse(QPointF(x, y), r, r)
+
+
+_CLOCKWORK_PALETTES = {
+    False: {
+        "plateA": "#EFE8D8", "plateB": "#DED3BE", "plateC": "#E8DECB",
+        "stripeLight": "#FFF9EA", "stripeDark": "#9E8C6C",
+        "vignette": "#5A4630", "vignetteA": 0.26,
+        "dialCenter": "#FCF8EE", "dialEdge": "#E3D6BC",
+        "dialInk": "#2A241C", "dialMuted": "#77654A",
+        "brassHi": "#EAD09A", "brassMid": "#C79A4E", "brassLow": "#7A5620", "brassLine": "#5A3E16",
+        "steelHi": "#DCE6F2", "steelMid": "#7E98B6", "steelLow": "#2C425A", "steelLine": "#1C2E42",
+        "roseHi": "#EAC6AE", "roseMid": "#B86A48", "roseLow": "#7A3E24", "roseLine": "#4E2414",
+        "ruby": "#A81E36", "rubyHi": "#F28A9C",
+        "shadow": "#2A1E12", "shadowA": 0.30,
+        "gearShadowA": 0.22, "handShadowA": 0.32,
+        "spring": "#1E3A5E", "second": "#A83232",
+        "grainAlpha": 0.65, "accent": "#B5432E",
+    },
+    True: {
+        "plateA": "#070A0E", "plateB": "#121820", "plateC": "#0A0E13",
+        "stripeLight": "#526172", "stripeDark": "#020304",
+        "vignette": "#000206", "vignetteA": 0.72,
+        "dialCenter": "#1A2330", "dialEdge": "#05080D",
+        "dialInk": "#F0DDB4", "dialMuted": "#B79B63",
+        "brassHi": "#E8CC8C", "brassMid": "#C9A45C", "brassLow": "#5E4318", "brassLine": "#1A1308",
+        "steelHi": "#C9D9EC", "steelMid": "#8FA8C8", "steelLow": "#23364C", "steelLine": "#0A121C",
+        "roseHi": "#E8B898", "roseMid": "#C47A4A", "roseLow": "#5E2E18", "roseLine": "#1E0E08",
+        "ruby": "#C2243E", "rubyHi": "#FF9AA8",
+        "shadow": "#000000", "shadowA": 0.55,
+        "gearShadowA": 0.50, "handShadowA": 0.55,
+        "spring": "#DCE8F6", "second": "#F4D48A",
+        "grainAlpha": 0.9, "accent": "#E2BC74",
+    },
+}
+
+_CLOCKWORK_SERIF_CACHE = []
+_CLOCKWORK_MONO_CACHE = []
+
+
+def _clockwork_serif_family():
+    if not _CLOCKWORK_SERIF_CACHE:
+        try:
+            fams = set(QFontDatabase.families())
+        except Exception:
+            fams = set()
+        chosen = "Cambria"
+        for f in ("Cambria", "Palatino Linotype", "Times New Roman", "Georgia", "SimSun"):
+            if f in fams:
+                chosen = f
+                break
+        _CLOCKWORK_SERIF_CACHE.append(chosen)
+    return _CLOCKWORK_SERIF_CACHE[0]
+
+
+def _clockwork_mono_family():
+    if not _CLOCKWORK_MONO_CACHE:
+        try:
+            fams = set(QFontDatabase.families())
+        except Exception:
+            fams = set()
+        chosen = "Cascadia Mono"
+        for f in ("Cascadia Mono", "Consolas", "Courier New"):
+            if f in fams:
+                chosen = f
+                break
+        _CLOCKWORK_MONO_CACHE.append(chosen)
+    return _CLOCKWORK_MONO_CACHE[0]
+
+
+def _clockwork_layout(w, h):
+    m = float(min(w, h))
+    m0 = m * 0.0047
+    specs = [
+        ("g0", None, 72, "brass", (0.0, 0.0)),
+        ("g1", "g0", 48, "steel", (-0.82, -0.57)),
+        ("g2", "g1", 32, "rose", (-0.94, 0.34)),
+        ("g3", "g2", 20, "brass", (-0.55, 0.835)),
+        ("g4", "g0", 36, "steel", (0.55, -0.835)),
+        ("g5", "g4", 24, "brass", (-0.98, -0.20)),
+        ("g6", "g0", 36, "rose", (-0.78, 0.62)),
+        ("g7", "g6", 20, "steel", (-0.42, 0.91)),
+        ("g8", "g7", 12, "brass", (-0.75, 0.66)),
+        ("g9", "g8", 16, "rose", (0.55, 0.835)),
+    ]
+    gears = []
+    gmap = {}
+    for key, parent, teeth, style, direction in specs:
+        R = m0 * (teeth + 2) / 2.0
+        Rp = m0 * teeth / 2.0
+        Rr = m0 * (teeth / 2.0 - 1.25)
+        if parent is None:
+            center = (w * 0.44, h * 0.40)
+            omega = 0.085
+            theta0 = 0.0
+        else:
+            par = gmap[parent]
+            dx, dy = direction
+            dl = math.hypot(dx, dy) or 1.0
+            ux, uy = dx / dl, dy / dl
+            dist = par["Rp"] + Rp
+            center = (par["c"][0] + ux * dist, par["c"][1] + uy * dist)
+            omega = -par["omega"] * par["teeth"] / float(teeth)
+            phi = math.atan2(uy, ux)
+            sa = 2.0 * math.pi / par["teeth"]
+            sb = 2.0 * math.pi / teeth
+            theta0 = (phi + math.pi) + sb * (-0.5 - (par["theta0"] - phi) / sa)
+        g = {"key": key, "c": center, "R": R, "Rp": Rp, "Rr": Rr, "teeth": teeth,
+             "style": style, "parent": parent, "omega": omega, "theta0": theta0}
+        gears.append(g)
+        gmap[key] = g
+    return {
+        "m": m,
+        "m0": m0,
+        "gears": gears,
+        "balance": (w * 0.18, h * 0.82, m * 0.070),
+        "dc": (w * 0.735, h * 0.50),
+        "R": m * 0.395,
+        "plate": (w * 0.42, h * 0.50, m * 0.62),
+    }
+
+
+def _clockwork_metal_grad(cx, cy, R, pal, style, angle=0.0):
+    g = QConicalGradient(QPointF(cx, cy), float(angle))
+    hi = QColor(pal[style + "Hi"])
+    mid = QColor(pal[style + "Mid"])
+    low = QColor(pal[style + "Low"])
+    deep = QColor(pal[style + "Line"])
+    for pos, col in (
+        (0.00, hi), (0.10, mid), (0.20, low), (0.29, deep), (0.37, low),
+        (0.48, mid), (0.56, hi), (0.66, mid), (0.76, low), (0.86, mid),
+        (0.94, hi), (1.00, hi),
+    ):
+        g.setColorAt(pos, col)
+    return g
+
+
+def _clockwork_metal_linear(x0, y0, x1, y1, pal, style):
+    g = QLinearGradient(QPointF(x0, y0), QPointF(x1, y1))
+    g.setColorAt(0.0, QColor(pal[style + "Hi"]))
+    g.setColorAt(0.32, QColor(pal[style + "Mid"]))
+    g.setColorAt(0.68, QColor(pal[style + "Low"]))
+    g.setColorAt(1.0, QColor(pal[style + "Mid"]))
+    return g
+
+
+def _clockwork_draw_jewel(p, cx, cy, R, pal, style="brass"):
+    grad = _clockwork_metal_grad(cx, cy, R, pal, style, 20.0)
+    p.setPen(QPen(QColor(pal[style + "Line"]), max(0.8, R * 0.14)))
+    p.setBrush(QBrush(grad))
+    p.drawEllipse(QPointF(cx, cy), R, R)
+    hi = QColor(pal[style + "Hi"])
+    hi.setAlphaF(0.45)
+    p.setPen(QPen(hi, max(0.7, R * 0.10)))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawEllipse(QPointF(cx, cy), R * 0.82, R * 0.82)
+    rg = QRadialGradient(QPointF(cx - R * 0.25, cy - R * 0.28), R * 1.4)
+    ruby = QColor(pal["ruby"])
+    ruby_hi = QColor(pal["rubyHi"])
+    deep = QColor(pal["ruby"]).darker(180)
+    rg.setColorAt(0.0, ruby_hi)
+    rg.setColorAt(0.35, ruby)
+    rg.setColorAt(1.0, deep)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QBrush(rg))
+    p.drawEllipse(QPointF(cx, cy), R * 0.62, R * 0.62)
+    hl = QColor(255, 255, 255)
+    hl.setAlphaF(0.50)
+    p.setBrush(hl)
+    p.drawEllipse(QPointF(cx - R * 0.20, cy - R * 0.22), R * 0.11, R * 0.11)
+
+
+def _clockwork_make_gear_sprite(R, teeth, m0, style, pal, quality, dark, dpr):
+    r_tip = R
+    r_root = m0 * (teeth / 2.0 - 1.25)
+    r_rim_in = r_root * 0.84
+    r_hub = max(r_root * 0.20, m0 * 1.8)
+    pad = R * 0.10
+    logical = (R + pad) * 2.0
+    px = max(16, int(round(logical * dpr)))
+    img = QImage(px, px, QImage.Format.Format_ARGB32_Premultiplied)
+    img.setDevicePixelRatio(dpr)
+    img.fill(Qt.GlobalColor.transparent)
+    p = QPainter(img)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    cx = cy = logical * 0.5
+    hi = QColor(pal[style + "Hi"])
+    mid = QColor(pal[style + "Mid"])
+    low = QColor(pal[style + "Low"])
+    line = QColor(pal[style + "Line"])
+    step = 2.0 * math.pi / teeth
+    poly = QPolygonF()
+    for i in range(teeth):
+        a = i * step
+        for frac, rad in ((0.0, r_root), (0.30, r_root), (0.38, r_tip), (0.62, r_tip), (0.70, r_root)):
+            ang = a + step * frac
+            poly.append(QPointF(cx + math.cos(ang) * rad, cy + math.sin(ang) * rad))
+    face = _clockwork_metal_linear(cx - R * 0.75, cy - R, cx + R * 0.75, cy + R, pal, style)
+    n_spokes = 5 if teeth >= 40 else (4 if teeth >= 24 else 3)
+    for k in range(n_spokes):
+        ang = k * 2.0 * math.pi / n_spokes
+        ca = math.cos(ang)
+        sa = math.sin(ang)
+        nx = -sa
+        ny = ca
+        w_hub = max(m0 * 1.5, r_hub * 0.32)
+        w_rim = max(m0 * 1.1, r_hub * 0.22)
+        r_out = r_rim_in + max(m0 * 0.6, (r_root - r_rim_in) * 0.5)
+        pts = [
+            QPointF(cx + ca * r_hub + nx * w_hub, cy + sa * r_hub + ny * w_hub),
+            QPointF(cx + ca * r_out + nx * w_rim, cy + sa * r_out + ny * w_rim),
+            QPointF(cx + ca * r_out - nx * w_rim, cy + sa * r_out - ny * w_rim),
+            QPointF(cx + ca * r_hub - nx * w_hub, cy + sa * r_hub - ny * w_hub),
         ]
-        tried = []
-        for major, minor, profile, label in versions:
-            tried.append(label)
-            fmt = QSurfaceFormat()
-            fmt.setVersion(major, minor)
-            fmt.setProfile(profile)
-            vp = QOpenGLVersionProfile(fmt)
-            try:
-                funcs = QOpenGLVersionFunctionsFactory.get(vp, ctx)
-            except Exception:
-                continue
-            if funcs is not None:
-                try:
-                    funcs.initializeOpenGLFunctions()
-                    return funcs, label
-                except Exception as e:
-                    debug_print(f"_get_gl_version_funcs: {label} initializeOpenGLFunctions 失败: {e}")
-                    continue
-        raise RuntimeError(f"无法获取 OpenGL 函数 (尝试过: {', '.join(tried)})")
+        p.setPen(QPen(line, max(0.8, R * 0.007)))
+        p.setBrush(QBrush(face))
+        p.drawPolygon(QPolygonF(pts))
+    path = QPainterPath()
+    path.setFillRule(Qt.FillRule.OddEvenFill)
+    path.addPolygon(poly)
+    path.closeSubpath()
+    path.addEllipse(QPointF(cx, cy), r_rim_in, r_rim_in)
+    p.setPen(QPen(line, max(1.0, R * 0.010)))
+    p.setBrush(QBrush(face))
+    p.drawPath(path)
+    p.save()
+    p.setClipPath(path)
+    rad = QRadialGradient(QPointF(cx - R * 0.30, cy - R * 0.36), R * 1.55)
+    lh = QColor(hi)
+    lh.setAlphaF(0.11 if dark else 0.16)
+    rad.setColorAt(0.0, lh)
+    rad.setColorAt(0.55, QColor(255, 255, 255, 0))
+    shc = QColor(pal["shadow"])
+    shc.setAlphaF(0.32 if dark else 0.18)
+    rad.setColorAt(1.0, shc)
+    p.fillRect(QRectF(cx - R * 1.1, cy - R * 1.1, R * 2.2, R * 2.2), QBrush(rad))
+    if quality != "low":
+        ring_step = max(2.0, R * (0.075 if quality in ("ultra", "high") else 0.10))
+        rr = r_hub + ring_step
+        k = 0
+        while rr < r_root * 0.98:
+            c = QColor(hi if k % 2 == 0 else pal["shadow"])
+            c.setAlphaF(0.045 if k % 2 == 0 else 0.055)
+            p.setPen(QPen(c, max(0.6, R * 0.004)))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(QPointF(cx, cy), rr, rr)
+            rr += ring_step
+            k += 1
+    bev = QColor(hi)
+    bev.setAlphaF(0.18 if dark else 0.25)
+    p.setPen(QPen(bev, max(1.2, R * 0.014)))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawPath(path)
+    p.restore()
+    p.setPen(QPen(line, max(1.0, R * 0.010)))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawPath(path)
+    hub_grad = _clockwork_metal_linear(cx - r_hub, cy - r_hub, cx + r_hub, cy + r_hub, pal, style)
+    p.setPen(QPen(line, max(1.0, R * 0.010)))
+    p.setBrush(QBrush(hub_grad))
+    p.drawEllipse(QPointF(cx, cy), r_hub, r_hub)
+    _clockwork_draw_jewel(p, cx, cy, max(m0 * 1.6, r_hub * 0.42), pal, style)
+    p.end()
+    return img, logical
 
-    class AuroraShaderWindow(QOpenGLWidget):
-        _VS_SRC = """
-        #version 330
-        in vec2 aPos;
-        out vec2 vUv;
-        void main() {
-            vUv = aPos * 0.5 + 0.5;
-            gl_Position = vec4(aPos, 0.0, 1.0);
-        }
-        """
-        _FS_SRC = """
-        #version 330
-        in vec2 vUv;
-        uniform float uTime;
-        uniform vec2 uResolution;
-        uniform float uQuality;
-        out vec4 fragColor;
 
-        float hash(vec2 p) {
-            return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
-        }
-        float vnoise(vec2 p) {
-            vec2 i = floor(p);
-            vec2 f = fract(p);
-            vec2 u = f * f * (3.0 - 2.0 * f);
-            return mix(mix(hash(i + vec2(0.0, 0.0)), hash(i + vec2(1.0, 0.0)), u.x),
-                       mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0, 1.0)), u.x), u.y);
-        }
-        float fbm(vec2 p, int octaves) {
-            float v = 0.0;
-            float a = 0.5;
-            for (int i = 0; i < 6; i++) {
-                if (i >= octaves) break;
-                v += a * vnoise(p);
-                p *= 2.0;
-                a *= 0.5;
-            }
-            return v;
-        }
+def _clockwork_make_shadow_sprite(R, dark, dpr):
+    logical = R * 2.4
+    px = max(16, int(round(logical * dpr)))
+    img = QImage(px, px, QImage.Format.Format_ARGB32_Premultiplied)
+    img.setDevicePixelRatio(dpr)
+    img.fill(Qt.GlobalColor.transparent)
+    p = QPainter(img)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    c = logical * 0.5
+    grad = QRadialGradient(QPointF(c, c), logical * 0.5)
+    col = QColor("#000000")
+    col.setAlphaF(0.42 if dark else 0.20)
+    grad.setColorAt(0.0, col)
+    grad.setColorAt(0.62, QColor(0, 0, 0, int((0.22 if dark else 0.10) * 255)))
+    grad.setColorAt(1.0, QColor(0, 0, 0, 0))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QBrush(grad))
+    p.drawEllipse(QPointF(c, c), logical * 0.5, logical * 0.5)
+    p.end()
+    return img, logical
 
-        void main() {
-            int qOct = 5;
-            int qBands = 5;
-            if (uQuality > 1.05) {
-                qOct = 6;
-            } else if (uQuality > 0.9) {
-                qOct = 5;
-            } else if (uQuality > 0.6) {
-                qOct = 4;
-                qBands = 4;
-            } else {
-                qOct = 3;
-                qBands = 3;
-            }
-            vec2 uv = vUv;
-            vec2 p = uv;
-            p.x *= uResolution.x / max(uResolution.y, 1.0);
 
-            float breath = 0.88 + 0.12 * sin(uTime * 0.4);
+def _clockwork_make_balance_sprite(R, pal, dark, dpr):
+    logical = (R + R * 0.10) * 2.0
+    px = max(16, int(round(logical * dpr)))
+    img = QImage(px, px, QImage.Format.Format_ARGB32_Premultiplied)
+    img.setDevicePixelRatio(dpr)
+    img.fill(Qt.GlobalColor.transparent)
+    p = QPainter(img)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    cx = cy = logical * 0.5
+    p.save()
+    p.translate(cx, cy)
+    hi = QColor(pal["steelHi"])
+    mid = QColor(pal["steelMid"])
+    low = QColor(pal["steelLow"])
+    line = QColor(pal["steelLine"])
+    path = QPainterPath()
+    path.setFillRule(Qt.FillRule.OddEvenFill)
+    path.addEllipse(QPointF(0.0, 0.0), R, R)
+    path.addEllipse(QPointF(0.0, 0.0), R * 0.84, R * 0.84)
+    grad = _clockwork_metal_linear(-R, -R, R, R, pal, "steel")
+    p.setPen(QPen(line, max(1.0, R * 0.014)))
+    p.setBrush(QBrush(grad))
+    p.drawPath(path)
+    p.save()
+    p.setClipPath(path)
+    rad = QRadialGradient(QPointF(-R * 0.35, -R * 0.4), R * 1.5)
+    lh = QColor(hi)
+    lh.setAlphaF(0.18)
+    rad.setColorAt(0.0, lh)
+    rad.setColorAt(0.5, QColor(255, 255, 255, 0))
+    shc = QColor(pal["shadow"])
+    shc.setAlphaF(0.38)
+    rad.setColorAt(1.0, shc)
+    p.fillRect(QRectF(-R * 1.1, -R * 1.1, R * 2.2, R * 2.2), QBrush(rad))
+    for k in range(1, 10):
+        rr = R * (0.12 + k * 0.085)
+        c = QColor(hi if k % 2 == 0 else pal["shadow"])
+        c.setAlphaF(0.05)
+        p.setPen(QPen(c, max(0.6, R * 0.006)))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(QPointF(0.0, 0.0), rr, rr)
+    bev = QColor(hi)
+    bev.setAlphaF(0.24)
+    p.setPen(QPen(bev, max(1.4, R * 0.020)))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawPath(path)
+    p.restore()
+    for k in range(3):
+        ang = k * 2.0 * math.pi / 3.0
+        ca = math.cos(ang)
+        sa = math.sin(ang)
+        nx = -sa
+        ny = ca
+        pts = [
+            QPointF(ca * R * 0.14 + nx * R * 0.048, sa * R * 0.14 + ny * R * 0.048),
+            QPointF(ca * R * 0.88 + nx * R * 0.032, sa * R * 0.88 + ny * R * 0.032),
+            QPointF(ca * R * 0.88 - nx * R * 0.032, sa * R * 0.88 - ny * R * 0.032),
+            QPointF(ca * R * 0.14 - nx * R * 0.048, sa * R * 0.14 - ny * R * 0.048),
+        ]
+        p.setPen(QPen(line, max(0.9, R * 0.008)))
+        p.setBrush(QBrush(grad))
+        p.drawPolygon(QPolygonF(pts))
+    p.setPen(QPen(line, max(0.9, R * 0.008)))
+    p.setBrush(QBrush(grad))
+    p.drawEllipse(QPointF(0.0, 0.0), R * 0.16, R * 0.16)
+    _clockwork_draw_jewel(p, 0.0, 0.0, R * 0.085, pal, "steel")
+    spring = QPainterPath()
+    turns = 3.6
+    steps = 160
+    for i in range(steps + 1):
+        f = i / float(steps)
+        ang = f * turns * 2.0 * math.pi
+        rad_s = R * (0.13 + 0.60 * f)
+        x = math.cos(ang) * rad_s
+        y = math.sin(ang) * rad_s
+        if i == 0:
+            spring.moveTo(x, y)
+        else:
+            spring.lineTo(x, y)
+    sc = QColor(pal["spring"])
+    sc.setAlphaF(0.78 if dark else 0.72)
+    pen = QPen(sc, max(1.1, R * 0.016))
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    p.setPen(pen)
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawPath(spring)
+    hl = QColor(pal["steelHi"])
+    hl.setAlphaF(0.22)
+    pen = QPen(hl, max(0.6, R * 0.006))
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    p.setPen(pen)
+    p.drawPath(spring)
+    p.restore()
+    p.end()
+    return img, logical
 
-            vec3 col = vec3(0.0);
-            float skyR = mix(0.005, 0.02, smoothstep(0.0, 0.5, uv.y));
-            float skyG = mix(0.008, 0.03, smoothstep(0.0, 0.5, uv.y));
-            float skyB = mix(0.02, 0.08, smoothstep(0.0, 0.5, uv.y));
-            col = vec3(skyR, skyG, skyB);
 
-            float neb = fbm(uv * 2.5 + vec2(uTime * 0.02, 1.3), qOct);
-            col += vec3(0.06, 0.04, 0.12) * smoothstep(0.45, 0.85, neb) * smoothstep(0.0, 1.0, uv.y) * 0.7;
-            col += vec3(0.10, 0.06, 0.18) * smoothstep(0.5, 0.95, neb) * smoothstep(0.3, 0.95, uv.y) * 0.5;
+def _clockwork_bridge_shape(path, width):
+    stroker = QPainterPathStroker()
+    stroker.setWidth(width)
+    stroker.setCapStyle(Qt.PenCapStyle.RoundCap)
+    stroker.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    return stroker.createStroke(path)
 
-            vec3 aurora = vec3(0.0);
-            float bandSum = 0.0;
 
-            vec3 bcol0 = vec3(0.15, 0.95, 0.45);
-            vec3 bcol1 = vec3(0.25, 0.80, 1.00);
-            vec3 bcol2 = vec3(0.30, 0.90, 0.80);
-            vec3 bcol3 = vec3(0.60, 0.30, 0.90);
-            vec3 bcol4 = vec3(0.95, 0.40, 0.70);
+def _clockwork_draw_bridge(p, pts, width, pal, style, dark):
+    path = QPainterPath()
+    path.moveTo(pts[0][0], pts[0][1])
+    for pt in pts[1:]:
+        path.lineTo(pt[0], pt[1])
+    shape = _clockwork_bridge_shape(path, width)
+    hi = QColor(pal[style + "Hi"])
+    mid = QColor(pal[style + "Mid"])
+    low = QColor(pal[style + "Low"])
+    line = QColor(pal[style + "Line"])
+    sh = QColor(pal["shadow"])
+    for ox, oy, a in ((width * 0.16, width * 0.22, pal["shadowA"] * 0.55),
+                      (width * 0.08, width * 0.12, pal["shadowA"] * 0.85)):
+        sh.setAlphaF(a)
+        p.save()
+        p.translate(ox, oy)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(sh)
+        p.drawPath(shape)
+        p.restore()
+    br = shape.boundingRect()
+    grad = _clockwork_metal_linear(br.left(), br.top(), br.right(), br.bottom(), pal, style)
+    p.setPen(QPen(line, max(1.2, width * 0.030)))
+    p.setBrush(QBrush(grad))
+    p.drawPath(shape)
+    p.save()
+    p.setClipPath(shape)
+    x0, y0 = pts[0]
+    x1, y1 = pts[-1]
+    dx = x1 - x0
+    dy = y1 - y0
+    dlen = math.hypot(dx, dy)
+    if dlen > 1e-3:
+        ux = dx / dlen
+        uy = dy / dlen
+        nx = -uy
+        ny = ux
+        cx0 = (br.left() + br.right()) * 0.5
+        cy0 = (br.top() + br.bottom()) * 0.5
+        span = max(br.width(), br.height())
+        off = -width * 0.9
+        k = 0
+        while off <= width * 0.9:
+            c = QColor(hi if k % 2 == 0 else pal["shadow"])
+            c.setAlphaF(0.040 if k % 2 == 0 else 0.045)
+            p.setPen(QPen(c, max(0.7, width * 0.012)))
+            p.drawLine(QPointF(cx0 + nx * off - ux * span, cy0 + ny * off - uy * span),
+                       QPointF(cx0 + nx * off + ux * span, cy0 + ny * off + uy * span))
+            off += width * 0.105
+            k += 1
+    rad = QLinearGradient(QPointF(br.left(), br.top()), QPointF(br.right(), br.bottom()))
+    lh = QColor(255, 255, 255)
+    lh.setAlphaF(0.09 if dark else 0.13)
+    rad.setColorAt(0.0, lh)
+    rad.setColorAt(0.45, QColor(255, 255, 255, 0))
+    shc = QColor(pal["shadow"])
+    shc.setAlphaF(0.42 if dark else 0.26)
+    rad.setColorAt(1.0, shc)
+    p.fillRect(br, QBrush(rad))
+    bev = QColor(hi)
+    bev.setAlphaF(0.24 if dark else 0.32)
+    p.setPen(QPen(bev, max(2.0, width * 0.055)))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawPath(shape)
+    p.restore()
+    p.setPen(QPen(line, max(1.2, width * 0.030)))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawPath(shape)
 
-            for (int k = 0; k < qBands; k++) {
-                float bk = float(k);
-                float phase = uTime * (0.04 + bk * 0.008) + bk * 1.8;
-                float n1 = fbm(vec2(p.x * 4.5 + bk * 1.3, uTime * 0.12 + bk * 0.7), qOct) - 0.5;
-                float n2 = fbm(vec2(p.x * 2.0 + bk * 2.1, uTime * 0.07 + bk * 1.2), qOct) - 0.5;
-                float n3 = fbm(vec2(p.x * 8.0 + bk * 0.8, uTime * 0.18 + bk * 0.5), qOct) - 0.5;
-                float cx = (0.15 + bk * 0.17) + n1 * 0.09 + sin(p.x * 2.2 + phase) * 0.03;
 
-                float bandW = 0.085 + bk * 0.02 + n1 * 0.05;
-                float dx = uv.x - cx;
-                float horizFall = exp(-(dx * dx) / (2.0 * bandW * bandW));
+def _clockwork_draw_screw(p, cx, cy, R, pal, style="steel", angle=25.0, dark=False):
+    grad = _clockwork_metal_grad(cx, cy, R, pal, style, angle)
+    line = QColor(pal[style + "Line"])
+    sh = QColor(pal["shadow"])
+    sh.setAlphaF(0.45 if dark else 0.25)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(sh)
+    p.drawEllipse(QPointF(cx + R * 0.12, cy + R * 0.16), R * 1.04, R * 1.04)
+    p.setPen(QPen(line, max(0.9, R * 0.12)))
+    p.setBrush(QBrush(grad))
+    p.drawEllipse(QPointF(cx, cy), R, R)
+    hi = QColor(pal[style + "Hi"])
+    hi.setAlphaF(0.7)
+    p.setPen(QPen(hi, max(0.8, R * 0.10)))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawEllipse(QPointF(cx, cy), R * 0.80, R * 0.80)
+    p.save()
+    p.translate(cx, cy)
+    p.rotate(angle)
+    slot = QColor(pal["shadow"])
+    slot.setAlphaF(0.9)
+    slot_pen = QPen(slot, max(1.3, R * 0.24))
+    slot_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    p.setPen(slot_pen)
+    p.drawLine(QPointF(-R * 0.60, 0.0), QPointF(R * 0.60, 0.0))
+    lip = QColor(hi)
+    lip.setAlphaF(0.75)
+    lip_pen = QPen(lip, max(0.7, R * 0.09))
+    lip_pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    p.setPen(lip_pen)
+    p.drawLine(QPointF(-R * 0.52, R * 0.16), QPointF(R * 0.52, R * 0.16))
+    p.restore()
+    hl = QColor(255, 255, 255)
+    hl.setAlphaF(0.75)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(hl)
+    p.drawEllipse(QPointF(cx - R * 0.38, cy - R * 0.40), R * 0.13, R * 0.13)
 
-                float curtainTop = 0.92 - bk * 0.06 + n2 * 0.08;
-                float curtainH = 0.55 + bk * 0.08 + n1 * 0.12;
-                curtainH = clamp(curtainH, 0.30, 0.80);
-                float yInCurtain = (curtainTop - uv.y) / (curtainH + 1e-6);
-                float vert = exp(-yInCurtain * yInCurtain * 1.2);
-                vert *= smoothstep(curtainH + 0.05, curtainH - 0.02, curtainTop - uv.y);
-                vert *= smoothstep(0.0, 0.12, curtainTop - uv.y);
 
-                float streak = 0.5 + 0.5 * sin(p.x * (30.0 + bk * 9.0) + phase * 2.0 + yInCurtain * 10.0);
-                streak = max(streak, 0.0);
-                streak *= 0.72 + 0.28 * sin(p.x * 64.0 + uTime * 0.6 + bk * 2.6 + yInCurtain * 26.0);
-                float bottomFade = clamp(1.0 - yInCurtain * 0.35, 0.25, 1.0);
-                float bandBreath = 0.7 + 0.3 * sin(uTime * 0.4 + bk * 1.8);
-                float bi = 1.2 - bk * 0.14;
-                float bandI = horizFall * vert * streak * bottomFade * bi * bandBreath * breath;
-                bandSum += bandI;
+def _clockwork_build_dial(w, h, dark, info_mode, dpr, quality):
+    lay = _clockwork_layout(w, h)
+    pal = _CLOCKWORK_PALETTES[bool(dark)]
+    dcx, dcy = lay["dc"]
+    R = lay["R"]
+    img = QImage(int(round(w * dpr)), int(round(h * dpr)), QImage.Format.Format_ARGB32_Premultiplied)
+    img.setDevicePixelRatio(dpr)
+    img.fill(Qt.GlobalColor.transparent)
+    p = QPainter(img)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+    R_face = R * 0.862
+    if dark:
+        bez_hi = QColor("#FFF1C6")
+        bez_mid = QColor("#D6AC5C")
+        bez_low = QColor("#7A5620")
+        bez_deep = QColor("#261906")
+        bez_line = QColor("#0E0903")
+        face_c = QColor("#1D2B3C")
+        face_e = QColor("#05080D")
+        ray_col = QColor("#C8DCF2")
+        sheen_hi = QColor(255, 255, 255, 46)
+        sheen_lo = QColor(0, 0, 0, 96)
+        chap_hi = QColor("#E2C07A")
+        chap_mid = QColor("#8A6A36")
+        chap_low = QColor("#2A1E0C")
+    else:
+        bez_hi = QColor("#FFF8E2")
+        bez_mid = QColor("#D2A65A")
+        bez_low = QColor("#8A6428")
+        bez_deep = QColor("#3A260A")
+        bez_line = QColor("#241606")
+        face_c = QColor("#F1E6CC")
+        face_e = QColor("#C7B285")
+        ray_col = QColor("#FFFFFF")
+        sheen_hi = QColor(255, 255, 255, 74)
+        sheen_lo = QColor(80, 58, 28, 54)
+        chap_hi = QColor("#FFF3D0")
+        chap_mid = QColor("#B88C48")
+        chap_low = QColor("#5A3E18")
+    halo = QRadialGradient(QPointF(dcx, dcy), R * 1.16)
+    halo.setColorAt(0.0, QColor(0, 0, 0, 0))
+    halo.setColorAt(0.80, QColor(0, 0, 0, 0))
+    shc = QColor(pal["shadow"])
+    shc.setAlphaF(0.42 if dark else 0.24)
+    halo.setColorAt(0.90, shc)
+    halo.setColorAt(1.0, QColor(0, 0, 0, 0))
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QBrush(halo))
+    p.drawEllipse(QPointF(dcx, dcy), R * 1.16, R * 1.16)
+    bezel = QPainterPath()
+    bezel.setFillRule(Qt.FillRule.OddEvenFill)
+    bezel.addEllipse(QPointF(dcx, dcy), R, R)
+    bezel.addEllipse(QPointF(dcx, dcy), R_face, R_face)
+    bez_grad = QConicalGradient(QPointF(dcx, dcy), 25.0)
+    for pos, col in (
+        (0.00, bez_hi), (0.045, bez_mid), (0.14, bez_low), (0.25, bez_deep),
+        (0.36, bez_low), (0.45, bez_mid), (0.515, bez_hi), (0.565, bez_hi),
+        (0.64, bez_mid), (0.76, bez_low), (0.88, bez_mid), (0.95, bez_hi), (1.00, bez_hi),
+    ):
+        bez_grad.setColorAt(pos, col)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QBrush(bez_grad))
+    p.drawPath(bezel)
+    p.save()
+    p.setClipPath(bezel)
+    ring_step = max(1.2, R * 0.012)
+    rr = R_face + ring_step
+    k = 0
+    while rr < R:
+        c = QColor(bez_hi if k % 2 == 0 else bez_deep)
+        c.setAlphaF(0.14 if k % 2 == 0 else 0.16)
+        p.setPen(QPen(c, max(0.6, R * 0.0032)))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(QPointF(dcx, dcy), rr, rr)
+        rr += ring_step
+        k += 1
+    flute_n = {"ultra": 160, "high": 144, "medium": 104, "low": 72}.get(quality, 144)
+    for i in range(flute_n):
+        ang = i * 2.0 * math.pi / flute_n
+        r0 = R_face + (R - R_face) * 0.22
+        r1 = R * 0.988
+        gd = QColor(bez_deep)
+        gd.setAlphaF(0.42 if dark else 0.30)
+        p.setPen(QPen(gd, max(0.8, R * 0.0045)))
+        p.drawLine(QPointF(dcx + math.cos(ang) * r0, dcy + math.sin(ang) * r0),
+                   QPointF(dcx + math.cos(ang) * r1, dcy + math.sin(ang) * r1))
+        hl = QColor(bez_hi)
+        hl.setAlphaF(0.28 if dark else 0.42)
+        p.setPen(QPen(hl, max(0.6, R * 0.003)))
+        p.drawLine(QPointF(dcx + math.cos(ang + 0.014) * r0, dcy + math.sin(ang + 0.014) * r0),
+                   QPointF(dcx + math.cos(ang + 0.014) * r1, dcy + math.sin(ang + 0.014) * r1))
+    rad = QRadialGradient(QPointF(dcx - R * 0.42, dcy - R * 0.46), R * 1.75)
+    lh = QColor(255, 255, 255)
+    lh.setAlphaF(0.30 if dark else 0.34)
+    rad.setColorAt(0.0, lh)
+    rad.setColorAt(0.38, QColor(255, 255, 255, 0))
+    shb = QColor(0, 0, 0)
+    shb.setAlphaF(0.50 if dark else 0.30)
+    rad.setColorAt(1.0, shb)
+    p.fillRect(QRectF(dcx - R * 1.05, dcy - R * 1.05, R * 2.1, R * 2.1), QBrush(rad))
+    p.restore()
+    p.setPen(QPen(bez_line, max(1.8, R * 0.010)))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawEllipse(QPointF(dcx, dcy), R, R)
+    p.setPen(QPen(bez_line, max(1.4, R * 0.007)))
+    p.drawEllipse(QPointF(dcx, dcy), R_face, R_face)
+    face_grad = QRadialGradient(QPointF(dcx - R_face * 0.24, dcy - R_face * 0.28), R_face * 1.55)
+    face_grad.setColorAt(0.0, face_c)
+    face_grad.setColorAt(0.55, face_c)
+    face_grad.setColorAt(1.0, face_e)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QBrush(face_grad))
+    p.drawEllipse(QPointF(dcx, dcy), R_face, R_face)
+    p.save()
+    clip = QPainterPath()
+    clip.addEllipse(QPointF(dcx, dcy), R_face, R_face)
+    p.setClipPath(clip)
+    light_ang = -2.35
+    for i in range(288):
+        ang = i * 2.0 * math.pi / 288.0
+        sheen = 0.5 + 0.5 * math.cos(ang - light_ang)
+        sheen = sheen ** 3
+        c = QColor(ray_col)
+        c.setAlphaF((0.035 if dark else 0.030) + (0.16 if dark else 0.15) * sheen)
+        r0 = R_face * 0.06
+        r1 = R_face * 0.90
+        p.setPen(QPen(c, max(0.8, R_face * 0.0042)))
+        p.drawLine(QPointF(dcx + math.cos(ang) * r0, dcy + math.sin(ang) * r0),
+                   QPointF(dcx + math.cos(ang) * r1, dcy + math.sin(ang) * r1))
+    for i in range(288):
+        ang = (i + 0.5) * 2.0 * math.pi / 288.0
+        sheen = 0.5 + 0.5 * math.cos(ang - light_ang + math.pi)
+        sheen = sheen ** 2
+        c = QColor(0, 0, 0)
+        c.setAlphaF((0.02 if dark else 0.015) + (0.07 if dark else 0.055) * sheen)
+        r0 = R_face * 0.10
+        r1 = R_face * 0.90
+        p.setPen(QPen(c, max(0.8, R_face * 0.0040)))
+        p.drawLine(QPointF(dcx + math.cos(ang) * r0, dcy + math.sin(ang) * r0),
+                   QPointF(dcx + math.cos(ang) * r1, dcy + math.sin(ang) * r1))
+    ring_c = QColor(255, 255, 255) if dark else QColor(80, 58, 28)
+    ring_c.setAlphaF(0.05 if dark else 0.05)
+    for k in range(1, 14):
+        rr = R_face * (0.10 + 0.062 * k)
+        p.setPen(QPen(ring_c, max(0.6, R_face * 0.0016)))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(QPointF(dcx, dcy), rr, rr)
+    sheen_grad = QLinearGradient(QPointF(dcx - R_face * 0.85, dcy - R_face * 0.9), QPointF(dcx + R_face * 0.8, dcy + R_face * 0.85))
+    sheen_grad.setColorAt(0.0, sheen_hi)
+    sheen_grad.setColorAt(0.42, QColor(255, 255, 255, 0))
+    sheen_grad.setColorAt(0.68, QColor(0, 0, 0, 0))
+    sheen_grad.setColorAt(1.0, sheen_lo)
+    p.fillRect(QRectF(dcx - R_face, dcy - R_face, R_face * 2.0, R_face * 2.0), QBrush(sheen_grad))
+    edge_sh = QRadialGradient(QPointF(dcx, dcy), R_face)
+    edge_sh.setColorAt(0.0, QColor(0, 0, 0, 0))
+    edge_sh.setColorAt(0.78, QColor(0, 0, 0, 0))
+    ec = QColor(0, 0, 0)
+    ec.setAlphaF(0.58 if dark else 0.34)
+    edge_sh.setColorAt(1.0, ec)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QBrush(edge_sh))
+    p.drawEllipse(QPointF(dcx, dcy), R_face, R_face)
+    chap = QPainterPath()
+    chap.setFillRule(Qt.FillRule.OddEvenFill)
+    chap.addEllipse(QPointF(dcx, dcy), R_face, R_face)
+    chap.addEllipse(QPointF(dcx, dcy), R_face * 0.895, R_face * 0.895)
+    chap_grad = QConicalGradient(QPointF(dcx, dcy), 30.0)
+    chap_grad.setColorAt(0.0, chap_hi)
+    chap_grad.setColorAt(0.25, chap_low)
+    chap_grad.setColorAt(0.50, chap_mid)
+    chap_grad.setColorAt(0.75, chap_low)
+    chap_grad.setColorAt(1.0, chap_hi)
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QBrush(chap_grad))
+    p.drawPath(chap)
+    for i in range(180):
+        ang = i * 2.0 * math.pi / 180.0
+        c = QColor(0, 0, 0)
+        c.setAlphaF(0.16 if dark else 0.10)
+        p.setPen(QPen(c, max(0.6, R_face * 0.0022)))
+        p.drawLine(QPointF(dcx + math.cos(ang) * R_face * 0.90, dcy + math.sin(ang) * R_face * 0.90),
+                   QPointF(dcx + math.cos(ang) * R_face, dcy + math.sin(ang) * R_face))
+    p.restore()
+    ink = QColor(pal["dialInk"])
+    tr_c = QColor(ink)
+    tr_c.setAlphaF(0.80)
+    p.setPen(QPen(tr_c, max(1.0, R_face * 0.006)))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawEllipse(QPointF(dcx, dcy), R_face * 0.875, R_face * 0.875)
+    p.drawEllipse(QPointF(dcx, dcy), R_face * 0.925, R_face * 0.925)
+    for i in range(60):
+        ang = -math.pi / 2.0 + i * 2.0 * math.pi / 60
+        major = (i % 5 == 0)
+        r0 = R_face * (0.855 if major else 0.885)
+        r1 = R_face * 0.925
+        c = QColor(ink)
+        c.setAlphaF(0.95 if major else 0.68)
+        p.setPen(QPen(c, max(1.0, R_face * (0.011 if major else 0.005))))
+        p.drawLine(QPointF(dcx + math.cos(ang) * r0, dcy + math.sin(ang) * r0),
+                   QPointF(dcx + math.cos(ang) * r1, dcy + math.sin(ang) * r1))
+    serif = _clockwork_serif_family()
+    num_font = QFont(serif)
+    num_font.setPixelSize(max(10, int(R_face * 0.108)))
+    num_font.setWeight(QFont.Weight.DemiBold)
+    p.setFont(num_font)
+    numerals = ["XII", "I", "II", "III", "IIII", "V", "VI", "VII", "VIII", "IX", "X", "XI"]
+    fm_num = QFontMetricsF(num_font)
+    for i, txt in enumerate(numerals):
+        ang = i * 2.0 * math.pi / 12.0
+        nx = dcx + math.sin(ang) * R_face * 0.715
+        ny = dcy - math.cos(ang) * R_face * 0.715
+        p.save()
+        p.translate(nx, ny)
+        p.rotate(math.degrees(ang))
+        tw = fm_num.horizontalAdvance(txt)
+        sh_c = QColor(0, 0, 0)
+        sh_c.setAlphaF(0.45 if dark else 0.30)
+        p.setPen(sh_c)
+        p.drawText(QPointF(-tw / 2.0 + R_face * 0.004, fm_num.capHeight() * 0.5 + R_face * 0.007), txt)
+        c = QColor(ink)
+        c.setAlphaF(0.98)
+        p.setPen(c)
+        p.drawText(QPointF(-tw / 2.0, fm_num.capHeight() * 0.5), txt)
+        p.restore()
+    small_font = QFont(serif)
+    small_font.setPixelSize(max(7, int(R_face * 0.038)))
+    small_font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, max(1.0, R_face * 0.008))
+    p.setFont(small_font)
+    mc = QColor(pal["dialMuted"])
+    mc.setAlphaF(0.78)
+    p.setPen(mc)
+    mtxt = "MECHANICAL"
+    fm_small = QFontMetricsF(small_font)
+    p.drawText(QPointF(dcx - fm_small.horizontalAdvance(mtxt) / 2.0, dcy + R_face * 0.40), mtxt)
+    if info_mode:
+        dw = R_face * 0.165
+        dh = R_face * 0.125
+        wx = dcx + R_face * 0.47 - dw / 2.0
+        wy = dcy - dh / 2.0
+        win_rect = QRectF(wx, wy, dw, dh)
+        p.setPen(QPen(bez_line, max(1.8, R_face * 0.013)))
+        p.setBrush(face_c)
+        p.drawRoundedRect(win_rect, dh * 0.16, dh * 0.16)
+        inner = win_rect.adjusted(dw * 0.08, dh * 0.08, -dw * 0.08, -dh * 0.08)
+        p.setPen(QPen(bez_mid, max(1.0, R_face * 0.007)))
+        p.setBrush(face_e)
+        p.drawRoundedRect(inner, dh * 0.10, dh * 0.10)
+        hl = QColor(bez_hi)
+        hl.setAlphaF(0.8)
+        p.setPen(QPen(hl, max(0.8, R_face * 0.005)))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawLine(QPointF(inner.left() + dh * 0.08, inner.top() + dh * 0.02),
+                   QPointF(inner.right() - dh * 0.08, inner.top() + dh * 0.02))
+    p.end()
+    return img
 
-                vec3 c = (k == 0) ? bcol0 : (k == 1) ? bcol1 : (k == 2) ? bcol2 : (k == 3) ? bcol3 : bcol4;
-                float persp = bk / 4.0;
-                c = mix(c, vec3(dot(c, vec3(0.33))), persp * 0.15);
-                aurora += c * bandI;
 
-                vec3 edgeCol = vec3(0.7, 0.3, 0.9) * (1.0 - persp);
-                float edge = smoothstep(0.0, 0.35, abs(dx) / bandW) * horizFall * vert * streak * 0.18;
-                aurora += edgeCol * edge;
-            }
+def _clockwork_build_overlay(w, h, dark, info_mode, dpr, quality):
+    pal = _CLOCKWORK_PALETTES[bool(dark)]
+    lay = _clockwork_layout(w, h)
+    m = lay["m"]
+    m0 = lay["m0"]
+    gmap = {g["key"]: g for g in lay["gears"]}
+    bx, by, Rb = lay["balance"]
+    img = QImage(int(round(w * dpr)), int(round(h * dpr)), QImage.Format.Format_ARGB32_Premultiplied)
+    img.setDevicePixelRatio(dpr)
+    img.fill(Qt.GlobalColor.transparent)
+    p = QPainter(img)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+    p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+    _clockwork_draw_bridge(p, [(0.32 * w, 0.08 * h), (0.39 * w, 0.19 * h), gmap["g0"]["c"]],
+                           max(0.030 * m, m0 * 5.0), pal, "steel", dark)
+    _clockwork_draw_bridge(p, [(0.24 * w, 0.15 * h), gmap["g1"]["c"]],
+                           max(0.026 * m, m0 * 4.4), pal, "steel", dark)
+    _clockwork_draw_bridge(p, [(0.47 * w, 0.06 * h), gmap["g5"]["c"]],
+                           max(0.024 * m, m0 * 4.0), pal, "rose", dark)
+    _clockwork_draw_bridge(p, [(0.58 * w, 0.09 * h), gmap["g4"]["c"]],
+                           max(0.024 * m, m0 * 4.0), pal, "rose", dark)
+    _clockwork_draw_bridge(p, [(0.12 * w, 0.73 * h), (bx, by)],
+                           max(0.026 * m, m0 * 4.4), pal, "steel", dark)
+    _clockwork_draw_bridge(p, [gmap["g0"]["c"], (0.60 * w, 0.46 * h)],
+                           max(0.020 * m, m0 * 3.4), pal, "brass", dark)
+    _clockwork_draw_screw(p, 0.32 * w, 0.08 * h, max(m0 * 2.2, 0.012 * m), pal, "steel", 35.0, dark)
+    _clockwork_draw_screw(p, 0.24 * w, 0.15 * h, max(m0 * 2.0, 0.011 * m), pal, "steel", -20.0, dark)
+    _clockwork_draw_screw(p, 0.47 * w, 0.06 * h, max(m0 * 2.0, 0.011 * m), pal, "rose", 15.0, dark)
+    _clockwork_draw_screw(p, 0.58 * w, 0.09 * h, max(m0 * 2.0, 0.011 * m), pal, "rose", -35.0, dark)
+    _clockwork_draw_screw(p, 0.12 * w, 0.73 * h, max(m0 * 2.2, 0.012 * m), pal, "steel", 20.0, dark)
+    for key, style in (("g0", "brass"), ("g1", "steel"), ("g4", "steel"), ("g5", "brass")):
+        c = gmap[key]["c"]
+        _clockwork_draw_jewel(p, c[0], c[1], max(m0 * 2.4, 0.011 * m), pal, style)
+    _clockwork_draw_jewel(p, bx, by, Rb * 0.13, pal, "brass")
+    dial_img = _clockwork_build_dial(w, h, dark, info_mode, dpr, quality)
+    p.drawImage(0, 0, dial_img)
+    p.end()
+    return img
 
-            aurora += bandSum * 0.10;
 
-            float intensity = clamp(max(max(aurora.r, aurora.g), aurora.b), 0.0, 1.8);
-            float glow = intensity / 1.8;
-            float bloom = glow * 0.65;
-            col += aurora * 0.9;
-            col += vec3(0.06, 0.16, 0.12) * bloom * 10.0;
+class ClockworkBackgroundWidget(_BuiltinFlowBg):
+    def __init__(self, parent=None, radius=0, info_mode=False):
+        super().__init__(parent, radius)
+        self.info_mode = bool(info_mode)
 
-            col = col / (1.0 + col * 0.30);
-            col = clamp(col, 0.0, 1.0);
-            col = pow(col, vec3(0.92));
-            fragColor = vec4(col, 1.0);
-        }
-        """
-
-        def __init__(self, parent=None):
-            super().__init__(parent)
-            self._shader_id = id(self)
-            self._t = 0.0
-            self.fps = 60
-            self._target_fps = 60
-            self._degraded = False
-            self.quality = "high"
-            self._prog = None
-            self._vao = None
-            self._vbo = None
-            self._funcs = None
-            self._loc_time = -1
-            self._loc_res = -1
-            self._loc_quality = -1
-            self._timer = QTimer(self)
-            self._timer.setTimerType(Qt.TimerType.PreciseTimer)
-            self._timer.timeout.connect(self._tick)
-            self._init_ok = False
-            self._frame_costs = []
-            self._auto_degrade = True
-
-        def _tick(self):
-            self._t += 1.0 / max(self.fps, 15)
+    def set_info_mode(self, on):
+        on = bool(on)
+        if on != self.info_mode:
+            self.info_mode = on
+            self._bufs = {}
             self.update()
 
-        def set_fps(self, fps):
-            self._target_fps = max(15, int(fps))
-            if not self._degraded:
-                self.fps = self._target_fps
-            self._timer.start(1000 // max(self.fps, 15))
+    def _render_base(self, p, w, h, dark):
+        pal = _CLOCKWORK_PALETTES[bool(dark)]
+        m = float(min(w, h))
+        if dark:
+            bg_a = QColor("#151A21")
+            bg_b = QColor("#0A0D12")
+            bg_c = QColor("#10141A")
+            plate_a = QColor("#303842")
+            plate_b = QColor("#1B2129")
+            plate_c = QColor("#11151B")
+        else:
+            bg_a = QColor("#EBE4D6")
+            bg_b = QColor("#D2C8B4")
+            bg_c = QColor("#E0D7C6")
+            plate_a = QColor("#F7F0E2")
+            plate_b = QColor("#DDD2BC")
+            plate_c = QColor("#C8BAA0")
+        g = QLinearGradient(QPointF(0.0, 0.0), QPointF(w * 0.85, float(h)))
+        g.setColorAt(0.0, bg_a)
+        g.setColorAt(0.55, bg_b)
+        g.setColorAt(1.0, bg_c)
+        p.fillRect(QRectF(0.0, 0.0, float(w), float(h)), QBrush(g))
+        brush_c = QColor("#FFFFFF") if dark else QColor("#FFFFFF")
+        brush_c.setAlphaF(0.035 if dark else 0.10)
+        p.setPen(QPen(brush_c, max(0.6, m * 0.0008)))
+        step = max(2.0, m * 0.0038)
+        yy = 0.0
+        while yy < h:
+            p.drawLine(QPointF(0.0, yy), QPointF(float(w), yy))
+            yy += step
+        brush_d = QColor("#000000")
+        brush_d.setAlphaF(0.07 if dark else 0.045)
+        p.setPen(QPen(brush_d, max(0.6, m * 0.0008)))
+        yy = step * 0.5
+        while yy < h:
+            p.drawLine(QPointF(0.0, yy), QPointF(float(w), yy))
+            yy += step * 2.0
+        pcx, pcy, pR = w * 0.42, h * 0.50, m * 0.62
+        halo = QRadialGradient(QPointF(pcx, pcy), pR * 1.12)
+        halo.setColorAt(0.0, QColor(0, 0, 0, 0))
+        halo.setColorAt(pR * 0.88 / (pR * 1.12), QColor(0, 0, 0, 0))
+        hc = QColor(0, 0, 0)
+        hc.setAlphaF(0.55 if dark else 0.26)
+        halo.setColorAt(pR * 1.0 / (pR * 1.12), hc)
+        halo.setColorAt(1.0, QColor(0, 0, 0, 0))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(halo))
+        p.drawEllipse(QPointF(pcx, pcy), pR * 1.12, pR * 1.12)
+        plate_grad = QRadialGradient(QPointF(pcx - pR * 0.35, pcy - pR * 0.4), pR * 1.7)
+        plate_grad.setColorAt(0.0, plate_a)
+        plate_grad.setColorAt(0.55, plate_b)
+        plate_grad.setColorAt(1.0, plate_c)
+        plate_path = QPainterPath()
+        plate_path.addEllipse(QPointF(pcx, pcy), pR, pR)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(plate_grad))
+        p.drawPath(plate_path)
+        p.save()
+        p.setClipPath(plate_path)
+        pr = m * 0.018
+        sx = pr * 1.55
+        sy = pr * 1.35
+        row = 0
+        y = pcy - pR - pr
+        while y < pcy + pR + pr:
+            x = pcx - pR - pr + (sx * 0.5 if row % 2 else 0.0)
+            while x < pcx + pR + pr:
+                c1 = QColor("#FFFFFF")
+                c1.setAlphaF(0.10 if dark else 0.20)
+                p.setPen(QPen(c1, max(0.7, m * 0.0012)))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawEllipse(QPointF(x - pr * 0.12, y - pr * 0.12), pr * 0.82, pr * 0.82)
+                c2 = QColor("#000000")
+                c2.setAlphaF(0.16 if dark else 0.08)
+                p.setPen(QPen(c2, max(0.7, m * 0.0012)))
+                p.drawEllipse(QPointF(x + pr * 0.12, y + pr * 0.12), pr * 0.82, pr * 0.82)
+                x += sx
+            y += sy
+            row += 1
+        for k in range(1, 16):
+            rr = pR * k / 16.0
+            cc = QColor("#FFFFFF") if dark else QColor("#5A4A30")
+            cc.setAlphaF(0.045 if dark else 0.05)
+            p.setPen(QPen(cc, max(0.7, m * 0.0012)))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawEllipse(QPointF(pcx, pcy), rr, rr)
+        lgrad = QLinearGradient(QPointF(pcx - pR, pcy - pR), QPointF(pcx + pR, pcy + pR))
+        lh = QColor(255, 255, 255)
+        lh.setAlphaF(0.20 if dark else 0.30)
+        lgrad.setColorAt(0.0, lh)
+        lgrad.setColorAt(0.45, QColor(255, 255, 255, 0))
+        sh = QColor(0, 0, 0)
+        sh.setAlphaF(0.42 if dark else 0.24)
+        lgrad.setColorAt(1.0, sh)
+        p.fillRect(QRectF(pcx - pR, pcy - pR, pR * 2.0, pR * 2.0), QBrush(lgrad))
+        p.restore()
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor("#05070A") if dark else QColor("#6A5A40"), max(2.0, m * 0.0030)))
+        p.drawEllipse(QPointF(pcx, pcy), pR, pR)
+        rim_hi = QColor("#FFFFFF")
+        rim_hi.setAlphaF(0.45 if dark else 0.75)
+        p.setPen(QPen(rim_hi, max(1.2, m * 0.0018)))
+        p.drawEllipse(QPointF(pcx, pcy), pR * 0.994, pR * 0.994)
+        rad = max(w, h) * 0.82
+        vg = QRadialGradient(QPointF(w * 0.55, h * 0.5), rad)
+        vg.setColorAt(0.0, QColor(0, 0, 0, 0))
+        vg.setColorAt(min(0.95, min(w, h) * 0.28 / rad), QColor(0, 0, 0, 0))
+        vc = QColor(pal["vignette"])
+        vc.setAlphaF(pal["vignetteA"])
+        vg.setColorAt(1.0, vc)
+        p.fillRect(QRectF(0.0, 0.0, float(w), float(h)), QBrush(vg))
+        p.save()
+        p.setOpacity(pal["grainAlpha"])
+        p.drawTiledPixmap(0, 0, w, h, _flow_grain())
+        p.restore()
 
-        def set_quality(self, quality):
-            self.quality = quality
-            self._degraded = False
+    def _assets(self, w, h, dark):
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        key = (int(w), int(h), bool(dark), self.quality, int(round(dpr * 100)))
+        item = self._bufs.get("cw_assets")
+        if item is not None and item[0] == key:
+            return item[1]
+        pal = _CLOCKWORK_PALETTES[bool(dark)]
+        lay = _clockwork_layout(w, h)
+        m0 = lay["m0"]
+        gears = []
+        for g in lay["gears"]:
+            img, logical = _clockwork_make_gear_sprite(g["R"], g["teeth"], m0, g["style"], pal, self.quality, dark, dpr)
+            sh_img, sh_logical = _clockwork_make_shadow_sprite(g["R"] * 1.22, dark, dpr)
+            gears.append((img, logical, sh_img, sh_logical))
+        bx, by, Rb = lay["balance"]
+        bal_img, bal_logical = _clockwork_make_balance_sprite(Rb, pal, dark, dpr)
+        bal_sh, bal_sh_logical = _clockwork_make_shadow_sprite(Rb * 1.18, dark, dpr)
+        assets = {"gears": gears, "balance": (bal_img, bal_logical), "bal_shadow": (bal_sh, bal_sh_logical)}
+        self._bufs["cw_assets"] = (key, assets)
+        return assets
 
-        def _record_frame_cost(self, cost):
-            if not self._auto_degrade:
+    def _overlay_image(self, w, h, dark):
+        dpr = max(1.0, float(self.devicePixelRatioF()))
+        key = (int(w), int(h), bool(dark), self.info_mode, self.quality, int(round(dpr * 100)))
+        item = self._bufs.get("cw_overlay")
+        if item is not None and item[0] == key:
+            return item[1]
+        img = _clockwork_build_overlay(w, h, dark, self.info_mode, dpr, self.quality)
+        self._bufs["cw_overlay"] = (key, img)
+        return img
+
+    def _draw_hand(self, p, cx, cy, R, ang, length_f, width_f, pal, style, dark, tail=0.10):
+        L = R * length_f
+        W = R * width_f
+        tip = QPointF(0.0, -L)
+        rs = QPointF(W, -L * 0.26)
+        rl = QPointF(W * 0.62, 0.0)
+        rt = QPointF(W * 0.55, R * tail)
+        lt = QPointF(-W * 0.55, R * tail)
+        ll = QPointF(-W * 0.62, 0.0)
+        ls = QPointF(-W, -L * 0.26)
+        tail_mid = QPointF(0.0, R * tail)
+        full = [tip, rs, rl, rt, lt, ll, ls]
+        left = [tip, ls, ll, lt, tail_mid]
+        right = [tip, tail_mid, rt, rl, rs]
+        hi = QColor(pal[style + "Hi"])
+        line = QColor(pal[style + "Line"])
+        p.save()
+        p.translate(cx, cy)
+        p.rotate(math.degrees(ang))
+        sh = QColor(pal["shadow"])
+        sh.setAlphaF(pal["handShadowA"])
+        p.save()
+        p.translate(R * 0.014, R * 0.020)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(sh)
+        p.drawPolygon(QPolygonF(full))
+        p.restore()
+        grad = _clockwork_metal_linear(-W, -L, W, R * tail, pal, style)
+        p.setPen(QPen(line, max(1.0, R * 0.007)))
+        p.setBrush(QBrush(grad))
+        p.drawPolygon(QPolygonF(full))
+        lf = QColor(hi)
+        lf.setAlphaF(0.22)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(lf)
+        p.drawPolygon(QPolygonF(left))
+        rf = QColor(pal["shadow"])
+        rf.setAlphaF(0.24)
+        p.setBrush(rf)
+        p.drawPolygon(QPolygonF(right))
+        ridge = QColor(hi)
+        ridge.setAlphaF(0.60)
+        pen = QPen(ridge, max(0.9, R * 0.007))
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
+        p.drawLine(QPointF(0.0, -L * 0.96), QPointF(0.0, R * tail * 0.72))
+        p.setPen(QPen(line, max(1.0, R * 0.007)))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPolygon(QPolygonF(full))
+        p.restore()
+
+    def _draw_second_hand(self, p, cx, cy, R, ang, pal, dark):
+        L = R * 0.86
+        col = QColor(pal["second"])
+        p.save()
+        p.translate(cx, cy)
+        p.rotate(math.degrees(ang))
+        sh = QColor(pal["shadow"])
+        sh.setAlphaF(pal["handShadowA"])
+        p.save()
+        p.translate(R * 0.014, R * 0.020)
+        pen = QPen(sh, max(1.4, R * 0.014))
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
+        p.drawLine(QPointF(0.0, R * 0.16), QPointF(0.0, -L))
+        p.restore()
+        dark_c = col.darker(170)
+        pen = QPen(dark_c, max(2.0, R * 0.017))
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
+        p.drawLine(QPointF(0.0, R * 0.16), QPointF(0.0, -L))
+        pen = QPen(col, max(1.2, R * 0.010))
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
+        p.drawLine(QPointF(0.0, R * 0.16), QPointF(0.0, -L))
+        p.setPen(QPen(dark_c, max(1.0, R * 0.008)))
+        p.setBrush(col)
+        p.drawEllipse(QPointF(0.0, R * 0.125), R * 0.030, R * 0.030)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(QPointF(0.0, R * 0.06), R * 0.020, R * 0.020)
+        p.restore()
+
+    def _paint_scene(self, p, w, h, dark, t):
+        pal = _CLOCKWORK_PALETTES[bool(dark)]
+        lay = _clockwork_layout(w, h)
+        if self.info_mode:
+            now = app_now()
+            t_anim = now.hour * 3600.0 + now.minute * 60.0 + now.second + now.microsecond / 1000000.0
+        else:
+            now = None
+            t_anim = t
+        assets = self._assets(w, h, dark)
+        for g, (sprite, logical, sh_img, sh_logical) in zip(lay["gears"], assets["gears"]):
+            cx, cy = g["c"]
+            R = g["R"]
+            sh_off = (R * 0.05, R * 0.07)
+            p.drawImage(QRectF(cx + sh_off[0] - sh_logical / 2.0, cy + sh_off[1] - sh_logical / 2.0,
+                               sh_logical, sh_logical), sh_img)
+            theta = g["theta0"] + g["omega"] * t_anim
+            p.save()
+            p.translate(cx, cy)
+            p.rotate(math.degrees(theta))
+            p.drawImage(QRectF(-logical / 2.0, -logical / 2.0, logical, logical), sprite)
+            p.restore()
+        bx, by, Rb = lay["balance"]
+        osc = 0.10 * math.sin(t_anim * (2.0 * math.pi / 2.4) + 0.5)
+        bal_sh, bal_sh_logical = assets["bal_shadow"]
+        p.drawImage(QRectF(bx + Rb * 0.05 - bal_sh_logical / 2.0, by + Rb * 0.07 - bal_sh_logical / 2.0,
+                           bal_sh_logical, bal_sh_logical), bal_sh)
+        bal_img, bal_logical = assets["balance"]
+        p.save()
+        p.translate(bx, by)
+        p.rotate(math.degrees(osc))
+        p.drawImage(QRectF(-bal_logical / 2.0, -bal_logical / 2.0, bal_logical, bal_logical), bal_img)
+        p.restore()
+        overlay = self._overlay_image(w, h, dark)
+        p.drawImage(0, 0, overlay)
+        dcx, dcy = lay["dc"]
+        R = lay["R"]
+        R_face = R * 0.862
+        if self.info_mode and now is not None:
+            dw = R_face * 0.165
+            dh = R_face * 0.125
+            wx = dcx + R_face * 0.47
+            wy = dcy
+            f = QFont(_clockwork_serif_family())
+            f.setPixelSize(max(10, int(dh * 0.72)))
+            f.setWeight(QFont.Weight.DemiBold)
+            p.setFont(f)
+            p.setPen(QColor(pal["dialInk"]))
+            txt = "%02d" % now.day
+            fm = QFontMetricsF(f)
+            p.drawText(QPointF(wx - fm.horizontalAdvance(txt) / 2.0, wy + fm.capHeight() * 0.36), txt)
+            secs = now.second + now.microsecond / 1000000.0
+            mins = now.minute + secs / 60.0
+            hrs = (now.hour % 12) + mins / 60.0
+            hour_ang = hrs * 2.0 * math.pi / 12.0
+            min_ang = mins * 2.0 * math.pi / 60.0
+            sec_ang = secs * 2.0 * math.pi / 60.0
+        else:
+            sec_ang = t * (2.0 * math.pi / 60.0) + 0.6
+            min_ang = sec_ang / 60.0 + 2.1
+            hour_ang = min_ang / 12.0 + 1.2
+        self._draw_hand(p, dcx, dcy, R, hour_ang, 0.50, 0.052, pal, "brass", dark, tail=0.10)
+        self._draw_hand(p, dcx, dcy, R, min_ang, 0.78, 0.040, pal, "steel", dark, tail=0.14)
+        self._draw_second_hand(p, dcx, dcy, R, sec_ang, pal, dark)
+        cap_grad = _clockwork_metal_linear(dcx - R * 0.06, dcy - R * 0.06, dcx + R * 0.06, dcy + R * 0.06, pal, "brass")
+        p.setPen(QPen(QColor(pal["brassLine"]), max(1.0, R * 0.006)))
+        p.setBrush(QBrush(cap_grad))
+        p.drawEllipse(QPointF(dcx, dcy), R * 0.050, R * 0.050)
+        _clockwork_draw_jewel(p, dcx, dcy, R * 0.032, pal, "brass")
+
+
+class _GuilinGLView(QOpenGLWidget):
+    def __init__(self, owner):
+        super().__init__(owner)
+        self._owner = owner
+        self._gl = None
+        self._prog = None
+        self._tex_relief = None
+        self._tex_albedo = {}
+        self._vbo = None
+        self._ibo = None
+        self._count = 0
+        self._mesh_q = None
+        self._z_edge = 0.0
+        self.ok = False
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+
+    def initializeGL(self):
+        gl = _guilin_gl()
+        if gl is None:
+            self.ok = False
+            return
+        self._gl = gl
+        try:
+            prog = QOpenGLShaderProgram()
+            if not prog.addShaderFromSourceCode(QOpenGLShader.ShaderTypeBit.Vertex, _GUILIN_VS):
+                self.ok = False
                 return
-            self._frame_costs.append(cost)
-            if len(self._frame_costs) >= 40:
-                avg = sum(self._frame_costs) / len(self._frame_costs)
-                self._frame_costs.clear()
-                budget = 1.0 / max(self._target_fps, 1)
-                if avg > budget * 0.85:
-                    if self.quality == "high":
-                        self.set_quality("medium")
-                        self._degraded = True
-                        log_message("极光GPU着色器检测到性能压力，画质已自动降为中", "INFO")
-                    elif self.quality == "medium":
-                        self.set_quality("low")
-                        self._degraded = True
-                        log_message("极光GPU着色器检测到性能压力，画质已自动降为低", "INFO")
-                    elif self.fps > max(20, int(self._target_fps * 0.6)):
-                        self.fps = max(20, int(self._target_fps * 0.6))
-                        self._degraded = True
-                        self._timer.start(1000 // max(self.fps, 15))
-                        log_message(f"极光GPU着色器检测到性能压力，帧率已自动降为 {self.fps}", "INFO")
-                elif self._degraded and avg < budget * 0.5:
-                    if self.fps < self._target_fps:
-                        self.fps = self._target_fps
-                        self._degraded = False
-                        self._timer.start(1000 // max(self.fps, 15))
-                        log_message("极光GPU着色器性能恢复，帧率已还原", "INFO")
-                    elif self.quality == "low":
-                        self.set_quality("medium")
-                        log_message("极光GPU着色器性能恢复，画质已升为中", "INFO")
-                    elif self.quality == "medium":
-                        self.set_quality("high")
-                        self._degraded = False
-                        log_message("极光GPU着色器性能恢复，画质已升为高", "INFO")
-
-        def initializeGL(self):
-            try:
-                ctx = self.context()
-                self._funcs, gl_ver = _get_gl_version_funcs(ctx)
-                cfmt = ctx.format()
-                renderer_str = "未知"
-                vendor_str = "未知"
-                try:
-                    renderer = self._funcs.glGetString(0x1F01)
-                    if renderer:
-                        renderer_str = renderer if isinstance(renderer, str) else str(renderer, encoding='utf-8', errors='ignore')
-                except Exception:
-                    pass
-                try:
-                    vendor = self._funcs.glGetString(0x1F00)
-                    if vendor:
-                        vendor_str = vendor if isinstance(vendor, str) else str(vendor, encoding='utf-8', errors='ignore')
-                except Exception:
-                    pass
-                self._renderer_name = renderer_str
-                low = renderer_str.lower()
-                if "nvidia" in low or "geforce" in low:
-                    compat_note = "NVIDIA: 完全兼容"
-                elif "amd" in low or "radeon" in low or "ati " in low:
-                    compat_note = "AMD: 兼容（如遇问题可降低画质）"
-                elif "intel" in low:
-                    compat_note = "Intel 核显: 兼容但性能有限"
-                else:
-                    compat_note = "未知厂商: 尝试兼容"
-                log_message(f"AuroraShader GL 初始化成功: {gl_ver}, 版本={cfmt.majorVersion()}.{cfmt.minorVersion()}, Profile={cfmt.profile()}, 厂商={vendor_str}, 渲染器={renderer_str}, 兼容={compat_note}", "INFO")
-                sw_keywords = ["microsoft", "llvmpipe", "softpipe", "swiftshader", "software", "gdi"]
-                if any(kw in low for kw in sw_keywords):
-                    raise RuntimeError(f"检测到软件渲染 ({renderer_str})，将回退到 CPU 版本以获得更好性能")
-                self._prog = QOpenGLShaderProgram(self)
-                if not self._prog.addShaderFromSourceCode(QOpenGLShader.ShaderTypeBit.Vertex, self._VS_SRC):
-                    raise RuntimeError("vs compile: " + self._prog.log())
-                if not self._prog.addShaderFromSourceCode(QOpenGLShader.ShaderTypeBit.Fragment, self._FS_SRC):
-                    raise RuntimeError("fs compile: " + self._prog.log())
-                self._prog.bindAttributeLocation("aPos", 0)
-                if not self._prog.link():
-                    raise RuntimeError("link: " + self._prog.log())
-                self._loc_time = self._prog.uniformLocation("uTime")
-                self._loc_res = self._prog.uniformLocation("uResolution")
-                self._loc_quality = self._prog.uniformLocation("uQuality")
-                import struct
-                verts = struct.pack('6f', -1.0, -1.0, 3.0, -1.0, -1.0, 3.0)
-                self._vbo = QOpenGLBuffer(QOpenGLBuffer.Type.VertexBuffer)
-                self._vbo.create()
-                self._vbo.bind()
-                self._vbo.allocate(verts, len(verts))
-                self._vbo.release()
-                self._vao = QOpenGLVertexArrayObject(self)
-                self._vao.create()
-                self._vao.bind()
-                self._vbo.bind()
-                self._prog.enableAttributeArray(0)
-                self._prog.setAttributeBuffer(0, 0x1406, 0, 2)
-                self._vbo.release()
-                self._vao.release()
-                self._init_ok = True
-                self._timer.start(1000 // max(self.fps, 15))
-                debug_print(f"AuroraShaderWindow 初始化成功, FPS={self.fps}, quality={self.quality}")
-            except Exception as e:
-                self._init_error = str(e)
-                log_message(f"AuroraShaderWindow 初始化失败: {e}", "ERROR")
-                self._init_ok = False
-                self._timer.stop()
-
-        def paintGL(self):
-            if not self._init_ok or self._funcs is None or self._prog is None:
+            if not prog.addShaderFromSourceCode(QOpenGLShader.ShaderTypeBit.Fragment, _GUILIN_FS):
+                self.ok = False
                 return
-            if not getattr(self, '_first_frame_logged', False):
-                self._first_frame_logged = True
-                log_message(f"AuroraShader paintGL 首帧: w={self.width()}, h={self.height()}, ctx={self.context() is not None}", "INFO")
-            frame_start = time.perf_counter() if self._auto_degrade else 0
-            f = self._funcs
-            dpr = self.devicePixelRatio() if hasattr(self, 'devicePixelRatio') else 1.0
-            vw = max(1, int(self.width() * dpr))
-            vh = max(1, int(self.height() * dpr))
-            f.glViewport(0, 0, vw, vh)
-            f.glClearColor(0.012, 0.018, 0.06, 1.0)
-            f.glClear(0x4000)
-            f.glDisable(0x0B71)
-            self._prog.bind()
-            self._prog.setUniformValue(self._loc_time, float(self._t))
-            self._prog.setUniformValue(self._loc_res, float(vw), float(vh))
-            qmap = {"ultra": 1.2, "high": 1.0, "medium": 0.7, "low": 0.45}
-            self._prog.setUniformValue(self._loc_quality, float(qmap.get(self.quality, 1.0)))
-            self._vao.bind()
-            f.glDrawArrays(4, 0, 3)
-            self._vao.release()
-            self._prog.release()
-            if self._auto_degrade:
-                self._record_frame_cost(time.perf_counter() - frame_start)
+            if not prog.link():
+                self.ok = False
+                return
+            self._prog = prog
+            relief_src = _guilin_relief_image()
+            if relief_src is None:
+                self.ok = False
+                return
+            tex_r = QOpenGLTexture(relief_src.mirrored(False, True))
+            tex_r.setMinificationFilter(QOpenGLTexture.Filter.Linear)
+            tex_r.setMagnificationFilter(QOpenGLTexture.Filter.Linear)
+            tex_r.setWrapMode(QOpenGLTexture.WrapMode.ClampToEdge)
+            self._tex_relief = tex_r
+            for dk, name in ((False, "guilin_albedo_light.png"), (True, "guilin_albedo_dark.png")):
+                path = _guilin_asset_path(name)
+                im = QImage(path) if os.path.isfile(path) else QImage()
+                if im.isNull():
+                    self.ok = False
+                    return
+                im = im.convertToFormat(QImage.Format.Format_RGBA8888).mirrored(False, True)
+                t = QOpenGLTexture(im)
+                t.setMinificationFilter(QOpenGLTexture.Filter.LinearMipMapLinear)
+                t.setMagnificationFilter(QOpenGLTexture.Filter.Linear)
+                t.setWrapMode(QOpenGLTexture.WrapMode.ClampToEdge)
+                t.generateMipMaps()
+                self._tex_albedo[dk] = t
+            self._vbo = QOpenGLBuffer(QOpenGLBuffer.Type.VertexBuffer)
+            self._vbo.create()
+            self._ibo = QOpenGLBuffer(QOpenGLBuffer.Type.IndexBuffer)
+            self._ibo.create()
+            self.ok = True
+            self._ensure_mesh()
+        except Exception:
+            self.ok = False
 
-        def cleanup(self):
+    def _ensure_mesh(self):
+        q = self._owner.quality
+        if q not in _GUILIN_MESH_N:
+            q = "high"
+        if self._mesh_q == q and self._count > 0:
+            return
+        mesh = _guilin_build_mesh(q)
+        if mesh is None:
+            self.ok = False
+            return
+        self._vbo.bind()
+        vb = mesh["verts"].tobytes()
+        self._vbo.allocate(vb, len(vb))
+        self._ibo.bind()
+        ib = mesh["tris"].tobytes()
+        self._ibo.allocate(ib, len(ib))
+        self._vbo.release()
+        self._ibo.release()
+        self._count = mesh["count"]
+        self._z_edge = mesh["z_edge"]
+        self._mesh_q = q
+
+    def _build_mvp(self, w, h):
+        yaw = float(self._owner._yaw)
+        pitch = float(self._owner._pitch)
+        zoom = float(self._owner._zoom)
+        cy = math.cos(yaw)
+        sy = math.sin(yaw)
+        sp = math.sin(pitch)
+        cp = math.cos(pitch)
+        base_scale = max(w / (_GUILIN_W * 1.04), h / (_GUILIN_D * 0.479)) * 1.04
+        req = 0.0
+        for dx in (-w * 0.5, w * 0.5):
+            for dy in (-h * 0.5, h * 0.5):
+                bx = dx
+                by = dy / max(0.15, sp)
+                x0 = bx * cy + by * sy
+                y0 = -bx * sy + by * cy
+                req = max(req, abs(x0) / (_GUILIN_W * 0.5), abs(y0) / (_GUILIN_D * 0.5))
+        bot_need = (h * 0.5) / max(1e-6, sp * _GUILIN_D * 0.5 - cp * self._z_edge) * 1.012
+        scale = max(base_scale * zoom, req * 1.06, bot_need)
+        ax = scale / (w * 0.5)
+        ay = scale / (h * 0.5)
+        rows = (
+            (ax * cy, -ax * sy, 0.0, 0.0),
+            (-ay * sp * sy, -ay * sp * cy, ay * cp, 0.0),
+            (-0.1 * sy, -0.1 * cy, 0.0, 0.0),
+            (0.0, 0.0, 0.0, 1.0),
+        )
+        flat = [v for r in rows for v in r]
+        return QMatrix4x4(*flat), cy, sy
+
+    def paintGL(self):
+        if not self.ok:
+            p = QPainter(self)
+            dark = widget_is_dark(self._owner)
+            st = _GUILIN_STYLE[bool(dark)]
+            g = QLinearGradient(0.0, 0.0, float(self.width()), float(self.height()))
+            g.setColorAt(0.0, QColor(st["fallbackA"]))
+            g.setColorAt(1.0, QColor(st["fallbackB"]))
+            p.fillRect(self.rect(), QBrush(g))
+            p.end()
+            return
+        self._ensure_mesh()
+        if not self.ok or self._count <= 0:
+            return
+        dpr = max(1.0, min(2.0, float(self.devicePixelRatioF() or 1.0)))
+        w = max(2, int(round(self.width() * dpr)))
+        h = max(2, int(round(self.height() * dpr)))
+        gl = self._gl
+        gl.glViewport(0, 0, w, h)
+        gl.glClearColor(0.0, 0.0, 0.0, 0.0)
+        gl.glClear(0x4000 | 0x0100)
+        gl.glEnable(0x0B71)
+        gl.glDepthFunc(0x0201)
+        mat, cy, sy = self._build_mvp(w, h)
+        dark = bool(widget_is_dark(self._owner))
+        st = _GUILIN_STYLE[dark]
+        p = self._prog
+        p.bind()
+        p.setUniformValue("uMvp", mat)
+        p.setUniformValue("uWorld", float(_GUILIN_W), float(_GUILIN_D))
+        p.setUniformValue("uTexel", 1.0 / 1024.0, 1.0 / 1024.0)
+        p.setUniformValue("uZMax", float(_GUILIN_Z))
+        p.setUniformValue("uElevMin", float(_GUILIN_EMIN))
+        p.setUniformValue("uElevRange", float(_GUILIN_ERANGE))
+        p.setUniformValue("uLevelBase", float(_GUILIN_LEVEL_BASE))
+        p.setUniformValue("uLevelStep", float(_GUILIN_LEVEL_STEP))
+        p.setUniformValue("uLightDir", QVector3D(_GUILIN_LIGHT[0], _GUILIN_LIGHT[1], _GUILIN_LIGHT[2]).normalized())
+        p.setUniformValue("uLineLow", QVector3D(*st["lineLow"]))
+        p.setUniformValue("uLineHigh", QVector3D(*st["lineHigh"]))
+        p.setUniformValue("uHazeColor", QVector3D(*st["haze"]))
+        p.setUniformValue("uAmbient", float(st["ambient"]))
+        p.setUniformValue("uGain", float(st["gain"]))
+        p.setUniformValue("uHazeStrength", float(st["hazeStrength"]))
+        p.setUniformValue("uOccStrength", float(st["occStrength"]))
+        p.setUniformValue("uHazeStart", 0.30)
+        p.setUniformValue("uHazeSpan", 1.45)
+        p.setUniformValue("uDepthRow", float(sy), float(cy))
+        p.setUniformValue("uFragSize", float(w), float(h))
+        rad = float(max(0, int(self._owner.radius or 0))) * dpr
+        p.setUniformValue("uRadius", rad)
+        albedo = self._tex_albedo[dark]
+        albedo.bind(0)
+        self._tex_relief.bind(1)
+        p.setUniformValue("uAlbedo", 0)
+        p.setUniformValue("uRelief", 1)
+        self._vbo.bind()
+        self._ibo.bind()
+        loc = p.attributeLocation("aPos")
+        if loc >= 0:
+            p.enableAttributeArray(loc)
+            p.setAttributeBuffer(loc, 0x1406, 0, 3, 12)
+            gl.glDrawElements(0x0004, self._count, 0x1405, None)
+            p.disableAttributeArray(loc)
+        self._vbo.release()
+        self._ibo.release()
+        albedo.release()
+        self._tex_relief.release()
+        p.release()
+        gl.glDisable(0x0B71)
+
+
+class _GuilinOverlay(QWidget):
+    def __init__(self, owner):
+        super().__init__(owner)
+        self._owner = owner
+        self._img = None
+        self._key = None
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+
+    def paintEvent(self, event):
+        w = self.width()
+        h = self.height()
+        if w <= 0 or h <= 0:
+            return
+        dark = widget_is_dark(self._owner)
+        try:
+            dpr = max(1.0, min(2.0, float(self.devicePixelRatioF() or 1.0)))
+        except Exception:
+            dpr = 1.0
+        key = (int(w), int(h), bool(dark), int(round(dpr * 100)))
+        if self._img is None or self._key != key:
+            self._img = _guilin_build_overlay(w, h, dark, dpr)
+            self._key = key
+        p = QPainter(self)
+        p.drawImage(0, 0, self._img)
+        p.end()
+
+
+class ContourBackgroundWidget(_BuiltinFlowBg):
+    def __init__(self, parent=None, radius=0, seed=None):
+        super().__init__(parent, radius)
+        self.timer.stop()
+        self._terrain_seed = 20261226
+        self._yaw = -0.05
+        self._pitch = 0.46
+        self._zoom = 1.0
+        self._dragging = False
+        self._drag_last = (0.0, 0.0)
+        self._gl = None
+        self._overlay = None
+        self._fallback = None
+        self._fallback_key = None
+        if _guilin_gl_ready():
             try:
-                if self._vbo is not None:
-                    self._vbo.destroy()
-                if self._vao is not None:
-                    self._vao.destroy()
-                if self._prog is not None:
-                    self._prog.removeAllShaders()
+                self._gl = _GuilinGLView(self)
+                self._overlay = _GuilinOverlay(self)
+            except Exception:
+                self._gl = None
+                self._overlay = None
+        self._sync_children()
+
+    def _sync_children(self):
+        r = self.rect()
+        if self._gl is not None:
+            self._gl.setGeometry(r)
+        if self._overlay is not None:
+            self._overlay.setGeometry(r)
+            self._overlay.raise_()
+
+    def set_fps(self, fps):
+        try:
+            self.fps = max(1, min(120, int(fps or 30)))
+        except (TypeError, ValueError):
+            self.fps = 30
+        if self.timer.isActive():
+            self.timer.stop()
+
+    def set_quality(self, quality):
+        super().set_quality(quality)
+        self._fallback = None
+        if self._gl is not None:
+            self._gl.update()
+        if self._overlay is not None:
+            self._overlay.update()
+
+    def set_radius(self, radius):
+        super().set_radius(radius)
+        if self._gl is not None:
+            self._gl.update()
+        if self._overlay is not None:
+            self._overlay.update()
+
+    def set_info_mode(self, on):
+        super().set_info_mode(on)
+        if self._overlay is not None:
+            self._overlay.update()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.timer.stop()
+        self._sync_children()
+        if self._gl is not None:
+            self._gl.update()
+        if self._overlay is not None:
+            self._overlay.update()
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._sync_children()
+
+    def _tick(self):
+        return
+
+    def _dpr(self):
+        try:
+            return max(1.0, min(2.0, float(self.devicePixelRatioF() or 1.0)))
+        except Exception:
+            return 1.0
+
+    def orbit_press(self, x, y):
+        self._dragging = True
+        self._drag_last = (float(x), float(y))
+
+    def orbit_drag(self, x, y):
+        if not self._dragging:
+            return
+        dx = float(x) - self._drag_last[0]
+        dy = float(y) - self._drag_last[1]
+        self._drag_last = (float(x), float(y))
+        self._yaw += dx * 0.008
+        self._pitch = max(0.34, min(0.82, self._pitch - dy * 0.006))
+        if self._gl is not None:
+            self._gl.update()
+
+    def orbit_zoom(self, delta):
+        try:
+            d = float(delta)
+        except (TypeError, ValueError):
+            return
+        if not d:
+            return
+        self._zoom = max(0.82, min(3.0, self._zoom * math.pow(1.0012, d)))
+        if self._gl is not None:
+            self._gl.update()
+
+    def orbit_release(self):
+        self._dragging = False
+
+    def paintEvent(self, event):
+        if self._gl is not None:
+            if self._overlay is not None:
+                self._overlay.update()
+            return
+        w = self.width()
+        h = self.height()
+        if w <= 0 or h <= 0:
+            return
+        dark = widget_is_dark(self)
+        dpr = self._dpr()
+        key = (int(w), int(h), bool(dark), int(round(dpr * 100)), self.radius, self.quality)
+        if self._fallback is None or self._fallback_key != key:
+            img = QImage(int(round(w * dpr)), int(round(h * dpr)), QImage.Format.Format_ARGB32_Premultiplied)
+            img.setDevicePixelRatio(dpr)
+            img.fill(Qt.GlobalColor.transparent)
+            p = QPainter(img)
+            p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            if self.radius > 0:
+                clip = QPainterPath()
+                clip.addRoundedRect(QRectF(0.0, 0.0, float(w), float(h)), float(self.radius), float(self.radius))
+                p.setClipPath(clip)
+            st = _GUILIN_STYLE[bool(dark)]
+            g = QLinearGradient(0.0, 0.0, float(w), float(h))
+            g.setColorAt(0.0, QColor(st["fallbackA"]))
+            g.setColorAt(1.0, QColor(st["fallbackB"]))
+            p.fillRect(QRectF(0.0, 0.0, float(w), float(h)), QBrush(g))
+            p.drawImage(0, 0, _guilin_build_overlay(w, h, dark, dpr))
+            p.end()
+            self._fallback = img
+            self._fallback_key = key
+        p = QPainter(self)
+        p.drawImage(0, 0, self._fallback)
+        p.end()
+
+
+class ClockworkCountdownWidget(QWidget):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._total_seconds = 0
+        self._expired = False
+        self._expired_text = tr("expired_short")
+        self._enable_flip = True
+        self._theme_dark = None
+        self._custom_color = None
+        self._custom_card = None
+        self._last_second = -1
+        self._blink_visible = True
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAutoFillBackground(False)
+        self._clock_timer = QTimer(self)
+        self._clock_timer.timeout.connect(self._on_clock_tick)
+        self._clock_timer.start(200)
+        self._blink_timer = QTimer(self)
+        self._blink_timer.timeout.connect(self._tick_blink)
+
+    def _resolve_dark(self):
+        if self._theme_dark is not None:
+            return bool(self._theme_dark)
+        win = self.window()
+        bg = getattr(win, "bg_dynamic_widget", None)
+        if bg is not None:
+            try:
+                return bool(widget_is_dark(bg))
             except Exception:
                 pass
+        master = getattr(win, "master", None)
+        theme = getattr(master, "theme", None)
+        if theme is not None:
+            return bool(getattr(theme, "is_dark", False))
+        return is_system_dark()
 
-        def closeEvent(self, event):
-            self.cleanup()
-            super().closeEvent(event)
+    def setThemeDark(self, dark):
+        self._theme_dark = None if dark is None else bool(dark)
+        self._custom_color = None
+        self._custom_card = None
+        self.update()
 
+    def refresh_theme(self):
+        self._custom_color = None
+        self._custom_card = None
+        self.update()
 
-    class AuroraShaderWidget(AuroraShaderWindow):
-        def __init__(self, parent=None, radius=0):
-            super().__init__(parent)
-            self.radius = max(0, int(radius))
-            self._fallback_check_done = False
-            self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-            self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            QTimer.singleShot(500, self._check_init_and_fallback)
+    def setEnableFlip(self, enabled):
+        self._enable_flip = bool(enabled)
 
-        def _check_init_and_fallback(self):
-            if self._fallback_check_done:
-                return
-            self._fallback_check_done = True
-            if not self._init_ok:
-                err = getattr(self, '_init_error', '未知错误')
-                log_message(f"AuroraShader GL 初始化失败，触发回退 (原因: {err})", "ERROR")
-                parent = self.parent()
-                if parent is not None:
-                    QTimer.singleShot(0, lambda: parent._fallback_to_cpu_dynamic_bg("aurora"))
-            else:
-                log_message(f"AuroraShaderWidget 回退检查通过: init_ok={self._init_ok}", "INFO")
+    def setColor(self, color):
+        try:
+            self._custom_color = QColor(color) if color else None
+        except Exception:
+            self._custom_color = None
+        self.update()
 
-        def set_radius(self, radius):
-            self.radius = max(0, int(radius))
-            self._apply_mask()
+    def setCardColor(self, color):
+        try:
+            self._custom_card = QColor(color) if color else None
+        except Exception:
+            self._custom_card = None
+        self.update()
 
-        def _apply_mask(self):
-            if self.radius > 0:
-                from PyQt6.QtGui import QRegion
-                path = QPainterPath()
-                path.addRoundedRect(QRectF(0, 0, self.width(), self.height()), self.radius, self.radius)
-                region = QRegion(path.toFillPolygon(QTransform()).toPolygon())
-                self.setMask(region)
-            else:
-                self.clearMask()
+    def setDigitSize(self, w, h):
+        pass
 
-        def trigger_click(self, x, y):
-            pass
+    def showExpired(self, text=None):
+        self._expired = True
+        self._expired_text = str(text or tr("expired_short"))
+        self._blink_visible = True
+        if self._enable_flip:
+            self._blink_timer.start(500)
+        self.update()
 
-        def is_init_ok(self):
-            return self._init_ok
+    def setTime(self, total_seconds):
+        if total_seconds is None:
+            self._total_seconds = 0
+            return
+        try:
+            total = int(total_seconds)
+        except Exception:
+            total = 0
+        if total <= 0:
+            if not self._expired:
+                self.showExpired()
+            return
+        self._expired = False
+        self._blink_timer.stop()
+        self._blink_visible = True
+        self._total_seconds = total
+        self.update()
 
-        def resizeEvent(self, event):
-            super().resizeEvent(event)
-            self._apply_mask()
+    def _tick_blink(self):
+        if not self._expired:
+            return
+        self._blink_visible = not self._blink_visible
+        self.update()
 
-
-    class SkyShaderWindow(QOpenGLWidget):
-        """GPU 着色器渲染的天空背景"""
-        _VS_SRC = """
-        #version 330
-        in vec2 aPos;
-        out vec2 vUv;
-        void main() {
-            vUv = aPos * 0.5 + 0.5;
-            gl_Position = vec4(aPos, 0.0, 1.0);
-        }
-        """
-        _FS_SRC = """
-        #version 330
-        in vec2 vUv;
-        uniform float uTime;
-        uniform vec2 uResolution;
-        uniform float uQuality;
-        out vec4 fragColor;
-
-        float hash3(vec3 p) {
-            p = fract(p * vec3(443.8975, 441.4235, 437.1955));
-            p += dot(p, p.yzx + 19.19);
-            return fract((p.x + p.y) * p.z);
-        }
-        float vnoise3(vec3 p) {
-            vec3 i = floor(p);
-            vec3 f = fract(p);
-            vec3 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-            return mix(
-                mix(mix(hash3(i + vec3(0.0, 0.0, 0.0)), hash3(i + vec3(1.0, 0.0, 0.0)), u.x),
-                    mix(hash3(i + vec3(0.0, 1.0, 0.0)), hash3(i + vec3(1.0, 1.0, 0.0)), u.x), u.y),
-                mix(mix(hash3(i + vec3(0.0, 0.0, 1.0)), hash3(i + vec3(1.0, 0.0, 1.0)), u.x),
-                    mix(hash3(i + vec3(0.0, 1.0, 1.0)), hash3(i + vec3(1.0, 1.0, 1.0)), u.x), u.y), u.z);
-        }
-        float fbm3(vec3 p) {
-            float v = 0.0;
-            float a = 0.5;
-            int oct = int(mix(3.0, 5.0, uQuality));
-            for (int i = 0; i < 5; i++) {
-                if (i >= oct) break;
-                v += a * vnoise3(p);
-                p = p * 2.03 + vec3(1.7, 9.2, 2.3);
-                a *= 0.5;
-            }
-            return v;
-        }
-        float fbm3lo(vec3 p) {
-            float v = 0.0;
-            float a = 0.5;
-            for (int i = 0; i < 3; i++) {
-                v += a * vnoise3(p);
-                p = p * 2.03 + vec3(1.7, 9.2, 2.3);
-                a *= 0.5;
-            }
-            return v;
-        }
-        float heightFade(float y) {
-            return smoothstep(0.25, 0.6, y) * (1.0 - smoothstep(1.0, 1.9, y));
-        }
-        float cloudDensityHi(vec3 p) {
-            float hf = heightFade(clamp(p.y, 0.0, 3.0));
-            if (hf < 0.002) return 0.0;
-            vec3 q = p * 0.9 + vec3(uTime * 0.015, 0.0, uTime * 0.008);
-            float w = fbm3(q);
-            vec3 qq = q + w * vec3(0.45, 0.55, 0.40);
-            float n = fbm3(qq * 1.3 + w * 0.8);
-            float coverage = 0.55;
-            float d = smoothstep(coverage, coverage + 0.20, n) * hf;
-            return d * 0.95;
-        }
-        float cloudDensityLo(vec3 p) {
-            float hf = heightFade(clamp(p.y, 0.0, 3.0));
-            if (hf < 0.002) return 0.0;
-            vec3 q = p * 0.9 + vec3(uTime * 0.015, 0.0, uTime * 0.008);
-            float w = fbm3lo(q);
-            vec3 qq = q + w * vec3(0.45, 0.55, 0.40);
-            float n = fbm3lo(qq * 1.3 + w * 0.8);
-            float d = smoothstep(0.72, 0.90, n) * hf;
-            return d * 0.80;
-        }
-        float hgPhase(float costh, float g) {
-            float g2 = g * g;
-            return (1.0 - g2) / pow(1.0 + g2 - 2.0 * g * costh, 1.5);
-        }
-
-        void main() {
-            vec2 uv = vUv;
-            float aspect = uResolution.x / max(uResolution.y, 1.0);
-            bool isLow = uQuality < 0.6;
-            bool isUltra = uQuality > 1.05;
-
-            vec3 skyTop = vec3(0.10, 0.22, 0.48);
-            vec3 skyMid = vec3(0.18, 0.40, 0.80);
-            vec3 skyHorizon = vec3(0.42, 0.58, 0.85);
-            vec3 col = mix(skyHorizon, skyMid, smoothstep(0.0, 0.45, uv.y));
-            col = mix(col, skyTop, smoothstep(0.45, 1.0, uv.y));
-            float warmHaze = exp(-pow(max(0.0, uv.y - 0.55), 1.5) * 3.5) * 0.08;
-            col += vec3(1.0, 0.78, 0.62) * warmHaze;
-            if (!isLow) {
-                float coolHaze = exp(-pow(max(0.0, 0.42 - uv.y), 1.5) * 3.0) * 0.10;
-                col += vec3(0.65, 0.75, 1.0) * coolHaze;
-            }
-
-            vec2 sunPos = vec2(0.72, 0.82);
-            float sunD = length((uv - sunPos) * vec2(aspect, 1.0));
-            float sunGlow = exp(-sunD * sunD * 50.0);
-            float sunDisc = smoothstep(0.028, 0.014, sunD);
-            col += vec3(1.3, 1.08, 0.82) * sunGlow * 0.40;
-            if (!isLow) {
-                col += vec3(1.1, 0.90, 0.68) * exp(-sunD * sunD * 15.0) * 0.25;
-            }
-            col = mix(col, vec3(1.25, 1.08, 0.85), sunDisc * 0.92);
-
-            vec3 sunDir3D = normalize(vec3(0.45, 0.75, 0.55));
-            vec3 rd = normalize(vec3((uv.x - 0.5) * aspect * 1.2, uv.y * 1.8 + 0.15, 0.8));
-            vec3 ro = vec3(0.0, 0.0, 0.0);
-            float cloudBottom = 0.55;
-            float cloudTop = 2.2;
-            float tEnter = (cloudBottom - ro.y) / max(rd.y, 0.001);
-            float tExit = (cloudTop - ro.y) / max(rd.y, 0.001);
-            if (tEnter < 0.0) tEnter = 0.0;
-            float transmittance = 1.0;
-            vec3 scatteredLight = vec3(0.0);
-            if (rd.y > 0.001 && tExit > tEnter && uv.y < 0.55) {
-                int maxSteps = 18;
-                if (uQuality > 1.05) maxSteps = 48;
-                else if (uQuality > 0.9) maxSteps = 36;
-                else if (uQuality > 0.6) maxSteps = 24;
-                else maxSteps = 18;
-                int steps = maxSteps;
-                float range = tExit - tEnter;
-                float stepSize = range / float(steps);
-                int lightSteps = 2;
-                if (isUltra) lightSteps = 4;
-                else if (uQuality > 0.6) lightSteps = 3;
-                else lightSteps = 2;
-                float lightStepSz = 0.12;
-                float costh = dot(rd, sunDir3D);
-                float phase = hgPhase(costh, 0.6) * 0.7 + hgPhase(costh, -0.3) * 0.25;
-                phase = clamp(phase, 0.0, 2.5);
-                float jitter = hash3(vec3(gl_FragCoord.xy, 0.0)) * stepSize - stepSize * 0.5;
-                for (int i = 0; i < 48; i++) {
-                    if (i >= steps) break;
-                    float t = tEnter + (float(i) + 0.5) * stepSize + jitter;
-                    vec3 pos = ro + rd * t;
-                    float dens = cloudDensityHi(pos);
-                    if (dens < 0.005) continue;
-                    float lt = 1.0;
-                    {
-                        vec3 lp = pos + sunDir3D * lightStepSz;
-                        for (int li = 0; li < 4; li++) {
-                            if (li >= lightSteps) break;
-                            float ld = cloudDensityLo(lp);
-                            lt *= exp(-ld * lightStepSz * 3.0);
-                            if (lt < 0.02) break;
-                            lp += sunDir3D * lightStepSz;
-                        }
-                    }
-                    float lightT = lt;
-                    float extinction = exp(-dens * stepSize * 2.0);
-                    transmittance *= extinction;
-                    vec3 litCol = mix(
-                        vec3(1.05, 0.88, 0.72),
-                        vec3(1.12, 0.66, 0.52),
-                        pow(1.0 - lightT, 1.5)
-                    );
-                    litCol += vec3(1.0, 0.88, 0.70) * pow(lightT, 2.5) * 0.30;
-                    if (isUltra) {
-                        litCol += vec3(1.15, 0.92, 0.78) * pow(lightT, 5.0) * 0.22;
-                    }
-                    vec3 shadowCol = mix(
-                        vec3(0.16, 0.13, 0.38),
-                        vec3(0.36, 0.14, 0.42),
-                        dens * 0.7
-                    );
-                    shadowCol += vec3(0.12, 0.10, 0.30) * (1.0 - lightT) * 0.4;
-                    vec3 cloudCol = mix(shadowCol, litCol, lightT);
-                    cloudCol += vec3(0.28, 0.40, 0.65) * 0.12 * (1.0 - lightT);
-                    scatteredLight += transmittance * dens * cloudCol * phase * stepSize * 0.9;
-                    if (transmittance < 0.005) break;
-                }
-            }
-            col = col * transmittance + scatteredLight;
-            col = col / (1.0 + col * 0.45);
-
-            if (uQuality > 0.9) {
-                vec2 toSun = sunPos - uv;
-                float distToSun = length(toSun * vec2(aspect, 1.0));
-                if (distToSun > 0.005 && distToSun < 1.5) {
-                    vec2 dir = normalize(toSun);
-                    int raySteps = 8;
-                    float occ = 0.0;
-                    for (int s = 1; s <= 8; s++) {
-                        if (s > raySteps) break;
-                        float fi = float(s) / float(raySteps);
-                        vec2 sp = uv + dir * fi * 0.25;
-                        vec3 rd_sp = normalize(vec3((sp.x - 0.5) * aspect * 1.2, sp.y * 1.8 + 0.15, 0.8));
-                        float t_sp = 0.8 / max(rd_sp.y, 0.001);
-                        occ += cloudDensityLo(rd_sp * t_sp);
-                    }
-                    occ = clamp(1.0 - occ / float(raySteps) * 0.4, 0.0, 1.0);
-                    float rayMask = exp(-distToSun * 2.2) * occ;
-                    col += vec3(1.15, 0.98, 0.72) * rayMask * 0.12 * transmittance;
-                }
-            }
-
-            float lum = dot(col, vec3(0.299, 0.587, 0.114));
-            float bloomThresh = 1.3;
-            float bloomStr = 0.0;
-            if (isUltra) { bloomThresh = 0.72; bloomStr = 0.22; }
-            else if (uQuality > 0.9) { bloomThresh = 0.75; bloomStr = 0.18; }
-            else if (uQuality > 0.6) { bloomThresh = 0.82; bloomStr = 0.10; }
-            else { bloomThresh = 1.3; bloomStr = 0.0; }
-            if (bloomStr > 0.0) {
-                float bloomMask = smoothstep(bloomThresh, 1.3, lum);
-                col += col * bloomMask * bloomStr;
-                col += vec3(1.0, 0.82, 0.55) * sunGlow * 0.10;
-            }
-
-            if (uQuality > 0.6) {
-                float dreamFog = exp(-pow(max(0.0, abs(uv.y - 0.5) - 0.15), 1.5) * 4.0) * 0.08;
-                col += vec3(0.85, 0.72, 0.95) * dreamFog * (1.0 - transmittance * 0.5);
-                col += vec3(0.95, 0.80, 0.65) * dreamFog * 0.5;
-            }
-
-            float sat = 1.18;
-            if (isUltra) sat = 1.22;
-            else if (uQuality > 0.9) sat = 1.18;
-            else if (uQuality > 0.6) sat = 1.12;
-            else sat = 1.06;
-            float lum2 = dot(col, vec3(0.299, 0.587, 0.114));
-            col = mix(vec3(lum2), col, sat);
-
-            float horizonMask = smoothstep(0.18, 0.0, uv.y);
-            col += vec3(0.85, 0.50, 0.28) * horizonMask * 0.14;
-
-            col = col / (col + vec3(0.24));
-            col = pow(col, vec3(0.90));
-            fragColor = vec4(clamp(col, 0.0, 1.0), 1.0);
-        }
-        """
-        _TEX_FS_SRC = """
-        #version 330
-        in vec2 vUv;
-        uniform sampler2D uTex;
-        out vec4 fragColor;
-        void main() {
-            fragColor = texture(uTex, vUv);
-        }
-        """
-
-        def __init__(self, parent=None):
-            super().__init__(parent)
-            self._shader_id = id(self)
-            self._t = 0.0
-            self.fps = 60
-            self._target_fps = 60
-            self._degraded = False
-            self.quality = "high"
-            self._prog = None
-            self._tex_prog = None
-            self._fbo = None
-            self._vao = None
-            self._vbo = None
-            self._funcs = None
-            self._loc_time = -1
-            self._loc_res = -1
-            self._loc_quality = -1
-            self._loc_tex = -1
-            self._timer = QTimer(self)
-            self._timer.setTimerType(Qt.TimerType.PreciseTimer)
-            self._timer.timeout.connect(self._tick)
-            self._init_ok = False
-            self._frame_costs = []
-            self._auto_degrade = True
-
-        def _tick(self):
-            self._t += 1.0 / max(self.fps, 15)
+    def _on_clock_tick(self):
+        if self.isVisible():
             self.update()
 
-        def set_fps(self, fps):
-            self._target_fps = max(15, int(fps))
-            if not self._degraded:
-                self.fps = self._target_fps
-            self._timer.start(1000 // max(self.fps, 15))
+    def _digit_font(self, px):
+        f = QFont(_clockwork_serif_family())
+        f.setPixelSize(max(8, int(px)))
+        f.setWeight(QFont.Weight.DemiBold)
+        return f
 
-        def set_quality(self, quality):
-            self.quality = quality
-            self._degraded = False
+    def _draw_screw(self, p, cx, cy, R, pal, angle, dark):
+        grad = _clockwork_metal_grad(cx, cy, R, pal, "brass", angle)
+        p.setPen(QPen(QColor(pal["brassLine"]), max(0.8, R * 0.12)))
+        p.setBrush(QBrush(grad))
+        p.drawEllipse(QPointF(cx, cy), R, R)
+        p.save()
+        p.translate(cx, cy)
+        p.rotate(angle)
+        slot = QColor(pal["shadow"])
+        slot.setAlphaF(0.85)
+        p.setPen(QPen(slot, max(1.0, R * 0.22)))
+        p.drawLine(QPointF(-R * 0.60, 0.0), QPointF(R * 0.60, 0.0))
+        p.restore()
 
-        def _record_frame_cost(self, cost):
-            if not self._auto_degrade:
-                return
-            self._frame_costs.append(cost)
-            if len(self._frame_costs) >= 40:
-                avg = sum(self._frame_costs) / len(self._frame_costs)
-                self._frame_costs.clear()
-                budget = 1.0 / max(self._target_fps, 1)
-                if avg > budget * 0.85:
-                    if self.quality == "high":
-                        self.set_quality("medium")
-                        self._degraded = True
-                        log_message("天空GPU着色器检测到性能压力，画质已自动降为中", "INFO")
-                    elif self.quality == "medium":
-                        self.set_quality("low")
-                        self._degraded = True
-                        log_message("天空GPU着色器检测到性能压力，画质已自动降为低", "INFO")
-                    elif self.fps > max(20, int(self._target_fps * 0.6)):
-                        self.fps = max(20, int(self._target_fps * 0.6))
-                        self._degraded = True
-                        self._timer.start(1000 // max(self.fps, 15))
-                        log_message(f"天空GPU着色器检测到性能压力，帧率已自动降为 {self.fps}", "INFO")
-                elif self._degraded and avg < budget * 0.5:
-                    if self.fps < self._target_fps:
-                        self.fps = self._target_fps
-                        self._degraded = False
-                        self._timer.start(1000 // max(self.fps, 15))
-                        log_message("天空GPU着色器性能恢复，帧率已还原", "INFO")
-                    elif self.quality == "low":
-                        self.set_quality("medium")
-                        log_message("天空GPU着色器性能恢复，画质已升为中", "INFO")
-                    elif self.quality == "medium":
-                        self.set_quality("high")
-                        self._degraded = False
-                        log_message("天空GPU着色器性能恢复，画质已升为高", "INFO")
+    def _draw_mini_gear(self, p, cx, cy, R, ang, pal, dark):
+        poly = QPolygonF()
+        teeth = 8
+        step = 2.0 * math.pi / teeth
+        for i in range(teeth):
+            a = ang + i * step
+            for frac, rad in ((0.0, R * 0.78), (0.30, R * 0.78), (0.40, R), (0.60, R), (0.70, R * 0.78)):
+                aa = a + step * frac
+                poly.append(QPointF(cx + math.cos(aa) * rad, cy + math.sin(aa) * rad))
+        p.setPen(QPen(QColor(pal["brassLine"]), max(0.8, R * 0.10)))
+        p.setBrush(QColor(pal["brassMid"]))
+        p.drawPolygon(poly)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(pal["dialEdge"]))
+        p.drawEllipse(QPointF(cx, cy), R * 0.34, R * 0.34)
 
-        def initializeGL(self):
-            try:
-                ctx = self.context()
-                self._funcs, gl_ver = _get_gl_version_funcs(ctx)
-                cfmt = ctx.format()
-                renderer_str = "未知"
-                vendor_str = "未知"
-                try:
-                    renderer = self._funcs.glGetString(0x1F01)
-                    if renderer:
-                        renderer_str = renderer if isinstance(renderer, str) else str(renderer, encoding='utf-8', errors='ignore')
-                except Exception:
-                    pass
-                try:
-                    vendor = self._funcs.glGetString(0x1F00)
-                    if vendor:
-                        vendor_str = vendor if isinstance(vendor, str) else str(vendor, encoding='utf-8', errors='ignore')
-                except Exception:
-                    pass
-                self._renderer_name = renderer_str
-                low = renderer_str.lower()
-                if "nvidia" in low or "geforce" in low:
-                    compat_note = "NVIDIA: 完全兼容"
-                elif "amd" in low or "radeon" in low or "ati " in low:
-                    compat_note = "AMD: 兼容（如遇问题可降低画质）"
-                elif "intel" in low:
-                    compat_note = "Intel 核显: 兼容但性能有限"
+    def _paint_expired(self, p, rect, main_top, main_bottom, dark, pal):
+        avail_w = max(20.0, rect.width() - max(24.0, rect.height() * 0.14))
+        avail_h = max(12.0, main_bottom - main_top)
+        txt = self._expired_text or tr("expired_short")
+        px = max(12, int(avail_h * 0.62))
+        serif = _clockwork_serif_family()
+        while px > 10:
+            f = QFont(serif)
+            f.setPixelSize(px)
+            f.setWeight(QFont.Weight.DemiBold)
+            fm = QFontMetricsF(f)
+            if fm.horizontalAdvance(txt) <= avail_w:
+                break
+            px -= 2
+        f = QFont(serif)
+        f.setPixelSize(max(10, px))
+        f.setWeight(QFont.Weight.DemiBold)
+        p.setFont(f)
+        fm = QFontMetricsF(f)
+        tw = fm.horizontalAdvance(txt)
+        cy = (main_top + main_bottom) * 0.5
+        col = QColor(self._custom_color) if self._custom_color is not None else QColor(pal["accent"])
+        p.setPen(col)
+        p.drawText(QPointF(rect.center().x() - tw / 2.0, cy + fm.capHeight() * 0.5), txt)
+
+    def _paint_groups(self, p, rect, pad_x, main_top, main_bottom, groups, now, dark, pal):
+        avail_w = max(40.0, rect.width() - 2.0 * pad_x)
+        avail_h = max(20.0, main_bottom - main_top)
+        serif = _clockwork_serif_family()
+        trial = 48
+        px = max(16, int(min(avail_h * 0.78, avail_h * 0.66 + 8)))
+        digit_col = QColor(self._custom_color) if self._custom_color is not None else QColor(pal["dialInk"])
+        label_col = QColor(pal["dialMuted"])
+        aperture_col = QColor(pal["dialEdge"]) if not dark else QColor(pal["plateC"])
+        if dark:
+            aperture_col = QColor("#080C12")
+        else:
+            aperture_col = QColor("#F4ECDA")
+        border_c = QColor(pal["brassMid"])
+        while px > 12:
+            font = self._digit_font(px)
+            fm = QFontMetricsF(font)
+            widths = [fm.horizontalAdvance(txt) for txt, _ in groups]
+            box_pad = max(6.0, px * 0.14)
+            box_ws = [max(px * 0.52, wd + box_pad * 2.0) for wd in widths]
+            sep_gap = max(6.0, px * 0.24)
+            group_gap = max(4.0, px * 0.14)
+            total_w = sum(box_ws) + sep_gap * 2.0 * (len(groups) - 1) + group_gap * (len(groups) - 1)
+            if total_w <= avail_w:
+                break
+            px -= 2
+        font = self._digit_font(px)
+        fm = QFontMetricsF(font)
+        widths = [fm.horizontalAdvance(txt) for txt, _ in groups]
+        box_pad = max(6.0, px * 0.14)
+        box_ws = [max(px * 0.52, wd + box_pad * 2.0) for wd in widths]
+        sep_gap = max(6.0, px * 0.24)
+        group_gap = max(4.0, px * 0.14)
+        total_w = sum(box_ws) + sep_gap * 2.0 * (len(groups) - 1) + group_gap * (len(groups) - 1)
+        x = rect.center().x() - total_w / 2.0
+        box_h = px * 1.12
+        box_y = main_top + max(0.0, (avail_h - box_h - px * 0.30) * 0.5)
+        label_px = max(8, int(px * 0.19))
+        label_font = QFont(serif)
+        label_font.setPixelSize(label_px)
+        label_font.setWeight(QFont.Weight.DemiBold)
+        label_font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, max(1.0, label_px * 0.12))
+        fm_label = QFontMetricsF(label_font)
+        sec_pulse = 0.0
+        if now is not None:
+            sec_pulse = max(0.0, 1.0 - (now.microsecond / 1000000.0) / 0.35)
+        sec_ang = 0.0
+        if now is not None:
+            sec_ang = (now.second + now.microsecond / 1000000.0) * 2.0 * math.pi / 60.0
+        for gi, (txt, unit) in enumerate(groups):
+            bw = box_ws[gi]
+            box_rect = QRectF(x, box_y, bw, box_h)
+            grad = QLinearGradient(box_rect.topLeft(), box_rect.bottomLeft())
+            ac = QColor(aperture_col)
+            grad.setColorAt(0.0, ac.darker(112) if dark else ac.lighter(102))
+            grad.setColorAt(1.0, ac)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QBrush(grad))
+            rad = max(3.0, px * 0.10)
+            p.drawRoundedRect(box_rect, rad, rad)
+            bcol = QColor(border_c)
+            base_a = 0.58 if dark else 0.62
+            if gi == 3 and sec_pulse > 0.0:
+                bcol = QColor(pal["brassHi"])
+                base_a = 0.58 + 0.42 * sec_pulse
+            bcol.setAlphaF(base_a)
+            p.setPen(QPen(bcol, max(1.0, px * 0.030)))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(box_rect.adjusted(0.6, 0.6, -0.6, -0.6), rad, rad)
+            p.setFont(font)
+            tw = widths[gi]
+            tx = box_rect.center().x() - tw / 2.0
+            ty = box_rect.center().y() + fm.capHeight() * 0.5
+            if dark:
+                sh = QColor(pal["shadow"])
+                sh.setAlphaF(0.55)
+                p.setPen(sh)
+                p.drawText(QPointF(tx + px * 0.015, ty + px * 0.028), txt)
+            else:
+                hl = QColor(255, 255, 255)
+                hl.setAlphaF(0.75)
+                p.setPen(hl)
+                p.drawText(QPointF(tx + px * 0.010, ty + px * 0.022), txt)
+            p.setPen(digit_col)
+            p.drawText(QPointF(tx, ty), txt)
+            p.setFont(label_font)
+            p.setPen(label_col)
+            uw = fm_label.horizontalAdvance(unit)
+            p.drawText(QPointF(box_rect.center().x() - uw / 2.0, box_rect.bottom() + label_px * 1.15), unit)
+            x += bw
+            if gi < len(groups) - 1:
+                gx = x + sep_gap + group_gap * 0.5
+                gy = box_rect.center().y()
+                self._draw_mini_gear(p, gx, gy, max(4.0, px * 0.095), sec_ang + gi * 0.4, pal, dark)
+                x += sep_gap * 2.0 + group_gap
+
+    def paintEvent(self, event):
+        w, h = self.width(), self.height()
+        if w < 20 or h < 16:
+            return
+        dark = self._resolve_dark()
+        pal = _CLOCKWORK_PALETTES[bool(dark)]
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        margin = max(2.0, h * 0.045)
+        rect = QRectF(margin, margin, w - 2.0 * margin, h - 2.0 * margin)
+        radius = max(6.0, h * 0.085)
+        p.save()
+        p.translate(0.0, max(1.5, h * 0.018))
+        p.setPen(Qt.PenStyle.NoPen)
+        sh = QColor(pal["shadow"])
+        sh.setAlphaF(0.35 if dark else 0.18)
+        p.setBrush(sh)
+        p.drawRoundedRect(rect, radius, radius)
+        p.restore()
+        face_grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
+        if self._custom_card is not None:
+            top = QColor(self._custom_card)
+            bot = top.darker(118) if dark else top.darker(108)
+            face_grad.setColorAt(0.0, top)
+            face_grad.setColorAt(1.0, bot)
+        else:
+            face_grad.setColorAt(0.0, QColor(pal["dialCenter"]))
+            face_grad.setColorAt(1.0, QColor(pal["dialEdge"]))
+        p.setBrush(QBrush(face_grad))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawRoundedRect(rect, radius, radius)
+        p.save()
+        clip = QPainterPath()
+        clip.addRoundedRect(rect, radius, radius)
+        p.setClipPath(clip)
+        sheen = QRadialGradient(QPointF(rect.left() + rect.width() * 0.28, rect.top() + rect.height() * 0.18), rect.width() * 0.75)
+        sheen.setColorAt(0.0, QColor(255, 255, 255, 26 if dark else 40))
+        sheen.setColorAt(1.0, QColor(255, 255, 255, 0))
+        p.fillRect(rect, QBrush(sheen))
+        line_c = QColor(pal["dialInk"])
+        line_c.setAlphaF(0.035 if dark else 0.045)
+        step = max(6.0, h * 0.022)
+        yy = rect.top()
+        while yy < rect.bottom():
+            p.setPen(QPen(line_c, 1.0))
+            p.drawLine(QPointF(rect.left(), yy), QPointF(rect.right(), yy))
+            yy += step
+        p.restore()
+        border_grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
+        border_grad.setColorAt(0.0, QColor(pal["brassHi"]))
+        border_grad.setColorAt(0.45, QColor(pal["brassMid"]))
+        border_grad.setColorAt(1.0, QColor(pal["brassLow"]))
+        bw = max(2.0, h * 0.018)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QBrush(border_grad), bw))
+        p.drawRoundedRect(rect.adjusted(bw * 0.5, bw * 0.5, -bw * 0.5, -bw * 0.5), radius, radius)
+        inner_line = QColor(pal["brassHi"])
+        inner_line.setAlphaF(0.55 if dark else 0.65)
+        p.setPen(QPen(inner_line, max(0.8, bw * 0.28)))
+        p.drawRoundedRect(rect.adjusted(bw * 1.6, bw * 1.6, -bw * 1.6, -bw * 1.6), max(2.0, radius - bw), max(2.0, radius - bw))
+        scr = max(3.2, h * 0.024)
+        inset = bw * 2.4 + scr * 1.05
+        for sx, sy, ang in ((rect.left() + inset, rect.top() + inset, 35.0),
+                            (rect.right() - inset, rect.top() + inset, -25.0),
+                            (rect.left() + inset, rect.bottom() - inset, -15.0),
+                            (rect.right() - inset, rect.bottom() - inset, 55.0)):
+            self._draw_screw(p, sx, sy, scr, pal, ang, dark)
+        now = app_now()
+        serif = _clockwork_serif_family()
+        mono = _clockwork_mono_family()
+        hdr_px = max(8, int(h * 0.085))
+        pad_x = max(14.0, h * 0.100)
+        top_y = rect.top() + max(18.0, h * 0.145)
+        local_label = tr("fs_clockwork_local")
+        time_txt = now.strftime("%H:%M:%S")
+        date_txt = now.strftime("%Y.%m.%d")
+        avail_hdr = max(40.0, rect.width() - 2.0 * pad_x)
+        while hdr_px > 7:
+            hf_t = QFont(serif)
+            hf_t.setPixelSize(hdr_px)
+            hf_t.setWeight(QFont.Weight.DemiBold)
+            hf_t.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, max(1.0, hdr_px * 0.10))
+            tf_t = QFont(mono)
+            tf_t.setPixelSize(hdr_px)
+            tf_t.setWeight(QFont.Weight.DemiBold)
+            wl = QFontMetricsF(hf_t).horizontalAdvance(local_label)
+            wd = QFontMetricsF(hf_t).horizontalAdvance(date_txt)
+            wt = QFontMetricsF(tf_t).horizontalAdvance(time_txt)
+            if wl + wd + wt + max(12.0, hdr_px * 0.9) <= avail_hdr:
+                break
+            hdr_px -= 1
+        hdr_font = QFont(serif)
+        hdr_font.setPixelSize(hdr_px)
+        hdr_font.setWeight(QFont.Weight.DemiBold)
+        hdr_font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, max(1.0, hdr_px * 0.10))
+        p.setFont(hdr_font)
+        hdr_c = QColor(pal["dialMuted"])
+        hdr_c.setAlphaF(0.95)
+        p.setPen(hdr_c)
+        p.drawText(QPointF(rect.left() + pad_x, top_y), local_label)
+        tfont = QFont(mono)
+        tfont.setPixelSize(hdr_px)
+        tfont.setWeight(QFont.Weight.DemiBold)
+        p.setFont(tfont)
+        fmm = QFontMetricsF(tfont)
+        time_c = QColor(pal["dialInk"])
+        time_c.setAlphaF(0.95)
+        p.setPen(time_c)
+        tx = rect.right() - pad_x - fmm.horizontalAdvance(time_txt)
+        p.drawText(QPointF(tx, top_y), time_txt)
+        p.setFont(hdr_font)
+        p.setPen(hdr_c)
+        fmh = QFontMetricsF(hdr_font)
+        dx = tx - fmh.horizontalAdvance(date_txt) - max(10.0, hdr_px * 0.7)
+        p.drawText(QPointF(dx, top_y), date_txt)
+        hy = top_y + max(6.0, h * 0.035)
+        hc = QColor(pal["brassMid"])
+        hc.setAlphaF(0.55)
+        p.setPen(QPen(hc, max(0.9, h * 0.004)))
+        p.drawLine(QPointF(rect.left() + pad_x, hy), QPointF(rect.right() - pad_x, hy))
+        midx = rect.center().x()
+        p.setBrush(QColor(pal["brassMid"]))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawPolygon(QPolygonF([
+            QPointF(midx, hy - h * 0.012),
+            QPointF(midx + h * 0.018, hy),
+            QPointF(midx, hy + h * 0.012),
+            QPointF(midx - h * 0.018, hy),
+        ]))
+        main_top = hy + max(8.0, h * 0.045)
+        main_bottom = rect.bottom() - max(8.0, h * 0.045)
+        if self._expired:
+            if self._blink_visible:
+                self._paint_expired(p, rect, main_top, main_bottom, dark, pal)
+            p.end()
+            return
+        total = max(0, int(self._total_seconds))
+        days = total // 86400
+        hours = (total % 86400) // 3600
+        mins = (total % 3600) // 60
+        secs = total % 60
+        groups = [
+            (str(days), tr("cd_unit_day")),
+            ("%02d" % hours, tr("cd_unit_hour")),
+            ("%02d" % mins, tr("cd_unit_minute")),
+            ("%02d" % secs, tr("cd_unit_second")),
+        ]
+        self._paint_groups(p, rect, pad_x, main_top, main_bottom, groups, now, dark, pal)
+        p.end()
+
+
+class ContourCountdownWidget(ClockworkCountdownWidget):
+    def _draw_reg_mark(self, p, cx, cy, R, pal):
+        col = QColor(pal["margin"])
+        col.setAlphaF(0.85)
+        p.setPen(QPen(col, max(1.0, R * 0.16)))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawEllipse(QPointF(cx, cy), R, R)
+        p.drawLine(QPointF(cx - R * 1.55, cy), QPointF(cx + R * 1.55, cy))
+        p.drawLine(QPointF(cx, cy - R * 1.55), QPointF(cx, cy + R * 1.55))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(col)
+        p.drawEllipse(QPointF(cx, cy), R * 0.24, R * 0.24)
+
+    def _draw_sep_marker(self, p, cx, cy, R, pal):
+        ac = QColor(pal["accent"])
+        p.setPen(QPen(ac, max(1.0, R * 0.16)))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPolygon(QPolygonF([
+            QPointF(cx, cy - R),
+            QPointF(cx + R * 0.72, cy),
+            QPointF(cx, cy + R),
+            QPointF(cx - R * 0.72, cy),
+        ]))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(ac)
+        p.drawEllipse(QPointF(cx, cy), R * 0.24, R * 0.24)
+        col = QColor(pal["margin"])
+        col.setAlphaF(0.65)
+        p.setPen(QPen(col, max(0.8, R * 0.10)))
+        p.drawLine(QPointF(cx - R * 1.40, cy), QPointF(cx - R * 1.05, cy))
+        p.drawLine(QPointF(cx + R * 1.05, cy), QPointF(cx + R * 1.40, cy))
+
+    def _paint_expired(self, p, rect, main_top, main_bottom, dark, pal):
+        avail_w = max(20.0, rect.width() - max(24.0, rect.height() * 0.14))
+        avail_h = max(12.0, main_bottom - main_top)
+        txt = self._expired_text or tr("expired_short")
+        serif = _clockwork_serif_family()
+        px = max(12, int(avail_h * 0.62))
+        while px > 10:
+            f = QFont(serif)
+            f.setPixelSize(px)
+            f.setWeight(QFont.Weight.DemiBold)
+            fm = QFontMetricsF(f)
+            if fm.horizontalAdvance(txt) <= avail_w:
+                break
+            px -= 2
+        f = QFont(serif)
+        f.setPixelSize(max(10, px))
+        f.setWeight(QFont.Weight.DemiBold)
+        p.setFont(f)
+        fm = QFontMetricsF(f)
+        tw = fm.horizontalAdvance(txt)
+        cy = (main_top + main_bottom) * 0.5
+        col = QColor(self._custom_color) if self._custom_color is not None else QColor(pal["accent"])
+        p.setPen(col)
+        p.drawText(QPointF(rect.center().x() - tw / 2.0, cy + fm.capHeight() * 0.5), txt)
+
+    def _paint_groups(self, p, rect, pad_x, main_top, main_bottom, groups, now, dark, pal):
+        avail_w = max(40.0, rect.width() - 2.0 * pad_x)
+        avail_h = max(20.0, main_bottom - main_top)
+        serif = _clockwork_serif_family()
+        px = max(16, int(min(avail_h * 0.78, avail_h * 0.66 + 8)))
+        digit_col = QColor(self._custom_color) if self._custom_color is not None else QColor(pal["labelColor"])
+        label_col = QColor(pal["margin"])
+        border_c = QColor(pal["margin"])
+        accent_c = QColor(pal["accent"])
+        bands = pal["bands"]
+        while px > 12:
+            font = self._digit_font(px)
+            fm = QFontMetricsF(font)
+            widths = [fm.horizontalAdvance(txt) for txt, _ in groups]
+            box_pad = max(6.0, px * 0.15)
+            box_ws = [max(px * 0.54, wd + box_pad * 2.0) for wd in widths]
+            sep_gap = max(7.0, px * 0.28)
+            group_gap = max(4.0, px * 0.14)
+            total_w = sum(box_ws) + sep_gap * 2.0 * (len(groups) - 1) + group_gap * (len(groups) - 1)
+            if total_w <= avail_w:
+                break
+            px -= 2
+        font = self._digit_font(px)
+        fm = QFontMetricsF(font)
+        widths = [fm.horizontalAdvance(txt) for txt, _ in groups]
+        box_pad = max(6.0, px * 0.15)
+        box_ws = [max(px * 0.54, wd + box_pad * 2.0) for wd in widths]
+        sep_gap = max(7.0, px * 0.28)
+        group_gap = max(4.0, px * 0.14)
+        total_w = sum(box_ws) + sep_gap * 2.0 * (len(groups) - 1) + group_gap * (len(groups) - 1)
+        x = rect.center().x() - total_w / 2.0
+        box_h = px * 1.12
+        box_y = main_top + max(0.0, (avail_h - box_h - px * 0.30) * 0.5)
+        label_px = max(8, int(px * 0.19))
+        label_font = QFont(serif)
+        label_font.setPixelSize(label_px)
+        label_font.setWeight(QFont.Weight.DemiBold)
+        label_font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, max(1.0, label_px * 0.12))
+        fm_label = QFontMetricsF(label_font)
+        sec_pulse = 0.0
+        if now is not None:
+            sec_pulse = max(0.0, 1.0 - (now.microsecond / 1000000.0) / 0.35)
+        for gi, (txt, unit) in enumerate(groups):
+            bw = box_ws[gi]
+            box_rect = QRectF(x, box_y, bw, box_h)
+            band_idx = min(len(bands) - 1, 3 + gi * 3)
+            band_c = QColor(bands[band_idx])
+            band_c.setAlphaF(0.62 if not dark else 0.55)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(band_c)
+            rad = max(2.0, px * 0.06)
+            p.drawRoundedRect(box_rect, rad, rad)
+            bcol = QColor(border_c)
+            bcol.setAlphaF(0.62 if dark else 0.55)
+            bw_px = max(1.0, px * 0.026)
+            if gi == 3 and sec_pulse > 0.0:
+                bcol = QColor(accent_c)
+                bcol.setAlphaF(0.62 + 0.38 * sec_pulse)
+                bw_px = max(1.4, px * 0.038)
+            p.setPen(QPen(bcol, bw_px))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRoundedRect(box_rect.adjusted(0.6, 0.6, -0.6, -0.6), rad, rad)
+            tk = max(2.5, px * 0.085)
+            tk_c = QColor(border_c)
+            tk_c.setAlphaF(0.75)
+            p.setPen(QPen(tk_c, max(0.8, px * 0.022)))
+            p.drawLine(QPointF(box_rect.left(), box_rect.top() + tk), QPointF(box_rect.left(), box_rect.top()))
+            p.drawLine(QPointF(box_rect.left(), box_rect.top()), QPointF(box_rect.left() + tk, box_rect.top()))
+            p.drawLine(QPointF(box_rect.right(), box_rect.top() + tk), QPointF(box_rect.right(), box_rect.top()))
+            p.drawLine(QPointF(box_rect.right(), box_rect.top()), QPointF(box_rect.right() - tk, box_rect.top()))
+            p.drawLine(QPointF(box_rect.left(), box_rect.bottom() - tk), QPointF(box_rect.left(), box_rect.bottom()))
+            p.drawLine(QPointF(box_rect.left(), box_rect.bottom()), QPointF(box_rect.left() + tk, box_rect.bottom()))
+            p.drawLine(QPointF(box_rect.right(), box_rect.bottom() - tk), QPointF(box_rect.right(), box_rect.bottom()))
+            p.drawLine(QPointF(box_rect.right(), box_rect.bottom()), QPointF(box_rect.right() - tk, box_rect.bottom()))
+            p.setFont(font)
+            tw = widths[gi]
+            tx = box_rect.center().x() - tw / 2.0
+            ty = box_rect.center().y() + fm.capHeight() * 0.5
+            if dark:
+                sh = QColor(pal["shadow"])
+                sh.setAlphaF(0.60)
+                p.setPen(sh)
+                p.drawText(QPointF(tx + px * 0.016, ty + px * 0.030), txt)
+            else:
+                hl = QColor(255, 255, 255)
+                hl.setAlphaF(0.70)
+                p.setPen(hl)
+                p.drawText(QPointF(tx + px * 0.010, ty + px * 0.022), txt)
+            p.setPen(digit_col)
+            p.drawText(QPointF(tx, ty), txt)
+            p.setFont(label_font)
+            p.setPen(label_col)
+            uw = fm_label.horizontalAdvance(unit)
+            p.drawText(QPointF(box_rect.center().x() - uw / 2.0, box_rect.bottom() + label_px * 1.15), unit)
+            x += bw
+            if gi < len(groups) - 1:
+                gx = x + sep_gap + group_gap * 0.5
+                gy = box_rect.center().y()
+                self._draw_sep_marker(p, gx, gy, max(4.0, px * 0.085), pal)
+                x += sep_gap * 2.0 + group_gap
+
+    def paintEvent(self, event):
+        w, h = self.width(), self.height()
+        if w < 20 or h < 16:
+            return
+        dark = self._resolve_dark()
+        pal = _CONTOUR_PALETTES[bool(dark)]
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        margin = max(2.0, h * 0.045)
+        rect = QRectF(margin, margin, w - 2.0 * margin, h - 2.0 * margin)
+        radius = max(4.0, h * 0.035)
+        p.save()
+        p.translate(0.0, max(1.5, h * 0.018))
+        p.setPen(Qt.PenStyle.NoPen)
+        sh = QColor(pal["vignette"])
+        sh.setAlphaF(0.40 if dark else 0.20)
+        p.setBrush(sh)
+        p.drawRoundedRect(rect, radius, radius)
+        p.restore()
+        face_grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
+        if self._custom_card is not None:
+            top = QColor(self._custom_card)
+            bot = top.darker(118) if dark else top.darker(108)
+            face_grad.setColorAt(0.0, top)
+            face_grad.setColorAt(1.0, bot)
+        elif dark:
+            face_grad.setColorAt(0.0, QColor("#0E1E27"))
+            face_grad.setColorAt(0.55, QColor("#0B1922"))
+            face_grad.setColorAt(1.0, QColor("#071218"))
+        else:
+            face_grad.setColorAt(0.0, QColor("#F8F3E8"))
+            face_grad.setColorAt(0.55, QColor("#F1E9D8"))
+            face_grad.setColorAt(1.0, QColor("#E8DECA"))
+        p.setBrush(QBrush(face_grad))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawRoundedRect(rect, radius, radius)
+        p.save()
+        clip = QPainterPath()
+        clip.addRoundedRect(rect, radius, radius)
+        p.setClipPath(clip)
+        grid_c = QColor(pal["grid"])
+        grid_c.setAlphaF(0.10 if dark else 0.12)
+        gstep_x = max(24.0, rect.width() / 16.0)
+        gstep_y = max(18.0, rect.height() / 8.0)
+        p.setPen(QPen(grid_c, max(0.7, h * 0.0012)))
+        gx = rect.left() + gstep_x
+        while gx < rect.right():
+            p.drawLine(QPointF(gx, rect.top()), QPointF(gx, rect.bottom()))
+            gx += gstep_x
+        gy = rect.top() + gstep_y
+        while gy < rect.bottom():
+            p.drawLine(QPointF(rect.left(), gy), QPointF(rect.right(), gy))
+            gy += gstep_y
+        curve_c = QColor(pal["margin"])
+        curve_c.setAlphaF(0.10 if dark else 0.13)
+        for k in range(4):
+            path = QPainterPath()
+            cx0 = rect.left() + rect.width() * 0.82
+            cy0 = rect.top() + rect.height() * 0.5
+            rw = rect.width() * (0.30 + k * 0.13)
+            rh = rect.height() * (0.42 + k * 0.17)
+            steps = 96
+            for i in range(steps + 1):
+                ang = i * 2.0 * math.pi / steps
+                wob = 1.0 + 0.055 * math.sin(ang * 3.0 + k * 1.3) + 0.03 * math.sin(ang * 5.0 - k)
+                px_ = cx0 + math.cos(ang) * rw * wob
+                py_ = cy0 + math.sin(ang) * rh * wob
+                if i == 0:
+                    path.moveTo(px_, py_)
                 else:
-                    compat_note = "未知厂商: 尝试兼容"
-                log_message(f"SkyShader GL 初始化成功: {gl_ver}, 版本={cfmt.majorVersion()}.{cfmt.minorVersion()}, Profile={cfmt.profile()}, 厂商={vendor_str}, 渲染器={renderer_str}, 兼容={compat_note}", "INFO")
-                sw_keywords = ["microsoft", "llvmpipe", "softpipe", "swiftshader", "software", "gdi"]
-                if any(kw in low for kw in sw_keywords):
-                    raise RuntimeError(f"检测到软件渲染 ({renderer_str})，将回退到 CPU 版本以获得更好性能")
-                self._prog = QOpenGLShaderProgram(self)
-                if not self._prog.addShaderFromSourceCode(QOpenGLShader.ShaderTypeBit.Vertex, self._VS_SRC):
-                    raise RuntimeError("vs compile: " + self._prog.log())
-                if not self._prog.addShaderFromSourceCode(QOpenGLShader.ShaderTypeBit.Fragment, self._FS_SRC):
-                    raise RuntimeError("fs compile: " + self._prog.log())
-                self._prog.bindAttributeLocation("aPos", 0)
-                if not self._prog.link():
-                    raise RuntimeError("link: " + self._prog.log())
-                self._loc_time = self._prog.uniformLocation("uTime")
-                self._loc_res = self._prog.uniformLocation("uResolution")
-                self._loc_quality = self._prog.uniformLocation("uQuality")
-                self._tex_prog = QOpenGLShaderProgram(self)
-                if not self._tex_prog.addShaderFromSourceCode(QOpenGLShader.ShaderTypeBit.Vertex, self._VS_SRC):
-                    raise RuntimeError("tex vs compile: " + self._tex_prog.log())
-                if not self._tex_prog.addShaderFromSourceCode(QOpenGLShader.ShaderTypeBit.Fragment, self._TEX_FS_SRC):
-                    raise RuntimeError("tex fs compile: " + self._tex_prog.log())
-                self._tex_prog.bindAttributeLocation("aPos", 0)
-                if not self._tex_prog.link():
-                    raise RuntimeError("tex link: " + self._tex_prog.log())
-                self._loc_tex = self._tex_prog.uniformLocation("uTex")
-                import struct
-                verts = struct.pack('6f', -1.0, -1.0, 3.0, -1.0, -1.0, 3.0)
-                self._vbo = QOpenGLBuffer(QOpenGLBuffer.Type.VertexBuffer)
-                self._vbo.create()
-                self._vbo.bind()
-                self._vbo.allocate(verts, len(verts))
-                self._vbo.release()
-                self._vao = QOpenGLVertexArrayObject(self)
-                self._vao.create()
-                self._vao.bind()
-                self._vbo.bind()
-                self._prog.enableAttributeArray(0)
-                self._prog.setAttributeBuffer(0, 0x1406, 0, 2)
-                self._vbo.release()
-                self._vao.release()
-                self._init_ok = True
-                self._timer.start(1000 // max(self.fps, 15))
-                debug_print(f"SkyShaderWindow 初始化成功, FPS={self.fps}, quality={self.quality}")
-            except Exception as e:
-                self._init_error = str(e)
-                log_message(f"SkyShaderWindow 初始化失败: {e}", "ERROR")
-                self._init_ok = False
-                self._timer.stop()
-
-        def _acquire_fbo(self, vw, vh):
-            try:
-                fw = max(2, int(vw * 0.75))
-                fh = max(2, int(vh * 0.75))
-                if self._fbo is None or self._fbo.width() != fw or self._fbo.height() != fh:
-                    if self._fbo is not None:
-                        self._fbo.delete()
-                    self._fbo = QOpenGLFramebufferObject(fw, fh)
-                    if not self._fbo.isValid():
-                        self._fbo = None
-            except Exception as e:
-                self._fbo = None
-                log_message(f"SkyShader FBO 创建失败，使用全分辨率渲染: {e}", "WARNING")
-            return self._fbo
-
-        def paintGL(self):
-            if not self._init_ok or self._funcs is None or self._prog is None:
-                return
-            if not getattr(self, '_first_frame_logged', False):
-                self._first_frame_logged = True
-                log_message(f"SkyShader paintGL 首帧: id={self._shader_id}, w={self.width()}, h={self.height()}, ctx={self.context() is not None}", "INFO")
-            frame_start = time.perf_counter() if self._auto_degrade else 0
-            f = self._funcs
-            dpr = self.devicePixelRatio() if hasattr(self, 'devicePixelRatio') else 1.0
-            vw = max(1, int(self.width() * dpr))
-            vh = max(1, int(self.height() * dpr))
-            fbo = self._acquire_fbo(vw, vh) if self._tex_prog is not None else None
-            if fbo is not None:
-                fbo.bind()
-                f.glViewport(0, 0, fbo.width(), fbo.height())
-            else:
-                f.glViewport(0, 0, vw, vh)
-            f.glClearColor(0.42, 0.62, 0.82, 1.0)
-            f.glClear(0x4000)
-            f.glDisable(0x0B71)
-            self._prog.bind()
-            self._prog.setUniformValue(self._loc_time, float(self._t))
-            self._prog.setUniformValue(self._loc_res, float(vw), float(vh))
-            qmap = {"ultra": 1.2, "high": 1.0, "medium": 0.7, "low": 0.45}
-            self._prog.setUniformValue(self._loc_quality, float(qmap.get(self.quality, 1.0)))
-            self._vao.bind()
-            f.glDrawArrays(4, 0, 3)
-            self._vao.release()
-            self._prog.release()
-            if fbo is not None:
-                fbo.release()
-                f.glViewport(0, 0, vw, vh)
-                f.glActiveTexture(0x84C0)
-                f.glBindTexture(0x0DE1, fbo.texture())
-                f.glTexParameteri(0x0DE1, 0x2801, 0x2601)
-                f.glTexParameteri(0x0DE1, 0x2800, 0x2601)
-                self._tex_prog.bind()
-                self._tex_prog.setUniformValue(self._loc_tex, 0)
-                self._vao.bind()
-                f.glDrawArrays(4, 0, 3)
-                self._vao.release()
-                self._tex_prog.release()
-                f.glBindTexture(0x0DE1, 0)
-            self._auto_degrade and self._record_frame_cost(time.perf_counter() - frame_start)
-
-        def cleanup(self):
-            try:
-                if self._vbo is not None:
-                    self._vbo.destroy()
-                if self._vao is not None:
-                    self._vao.destroy()
-                if self._prog is not None:
-                    self._prog.removeAllShaders()
-                if self._tex_prog is not None:
-                    self._tex_prog.removeAllShaders()
-                if self._fbo is not None:
-                    self._fbo.delete()
-                    self._fbo = None
-            except Exception:
-                pass
-
-        def closeEvent(self, event):
-            self.cleanup()
-            super().closeEvent(event)
-
-
-    class SkyShaderWidget(SkyShaderWindow):
-        def __init__(self, parent=None, radius=0):
-            super().__init__(parent)
-            self.radius = max(0, int(radius))
-            self._fallback_check_done = False
-            self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-            self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            QTimer.singleShot(300, self._check_init_and_fallback)
-
-        def _check_init_and_fallback(self):
-            if self._fallback_check_done:
-                return
-            self._fallback_check_done = True
-            if not self._init_ok:
-                err = getattr(self, '_init_error', '未知错误')
-                log_message(f"SkyShader GL 初始化失败，触发回退 (原因: {err})", "ERROR")
-                parent = self.parent()
-                if parent is not None:
-                    QTimer.singleShot(0, lambda: parent._fallback_to_cpu_dynamic_bg("sky"))
-            else:
-                log_message(f"SkyShaderWidget 回退检查通过: init_ok={self._init_ok}", "INFO")
-
-        def set_radius(self, radius):
-            self.radius = max(0, int(radius))
-            self._apply_mask()
-
-        def _apply_mask(self):
-            if self.radius > 0:
-                from PyQt6.QtGui import QRegion
-                path = QPainterPath()
-                path.addRoundedRect(QRectF(0, 0, self.width(), self.height()), self.radius, self.radius)
-                region = QRegion(path.toFillPolygon(QTransform()).toPolygon())
-                self.setMask(region)
-            else:
-                self.clearMask()
-
-        def trigger_click(self, x, y):
-            pass
-
-        def is_init_ok(self):
-            return self._init_ok
-
-        def resizeEvent(self, event):
-            super().resizeEvent(event)
-            self._apply_mask()
-
-
-    class _GLCompositingKeeper(QOpenGLWidget):
-        def __init__(self, parent=None):
-            super().__init__(parent)
-            self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-            self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            self.setGeometry(0, 0, 1, 1)
-
-        def paintGL(self):
-            try:
-                f, _ = _get_gl_version_funcs(self.context())
-                f.glClearColor(0.0, 0.0, 0.0, 0.0)
-                f.glClear(0x4000)
-            except Exception:
-                pass
+                    path.lineTo(px_, py_)
+            path.closeSubpath()
+            p.setPen(QPen(curve_c, max(0.8, h * 0.0022)))
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawPath(path)
+        p.restore()
+        bw = max(1.6, h * 0.012)
+        border_grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
+        if dark:
+            border_grad.setColorAt(0.0, QColor("#E6D3A2"))
+            border_grad.setColorAt(0.5, QColor("#B99C68"))
+            border_grad.setColorAt(1.0, QColor("#8A7448"))
+        else:
+            border_grad.setColorAt(0.0, QColor("#6A5740"))
+            border_grad.setColorAt(0.5, QColor("#5A4A34"))
+            border_grad.setColorAt(1.0, QColor("#4A3A28"))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QBrush(border_grad), bw))
+        p.drawRoundedRect(rect.adjusted(bw * 0.5, bw * 0.5, -bw * 0.5, -bw * 0.5), radius, radius)
+        inner_c = QColor(pal["margin"])
+        inner_c.setAlphaF(0.55)
+        p.setPen(QPen(inner_c, max(0.8, bw * 0.38)))
+        inset2 = bw * 2.4
+        p.drawRoundedRect(rect.adjusted(inset2, inset2, -inset2, -inset2), max(1.5, radius - bw), max(1.5, radius - bw))
+        scr = max(3.0, h * 0.022)
+        inset = bw * 2.2 + scr * 2.2
+        for sx, sy in ((rect.left() + inset, rect.top() + inset),
+                       (rect.right() - inset, rect.top() + inset),
+                       (rect.left() + inset, rect.bottom() - inset),
+                       (rect.right() - inset, rect.bottom() - inset)):
+            self._draw_reg_mark(p, sx, sy, scr, pal)
+        now = app_now()
+        serif = _clockwork_serif_family()
+        mono = _clockwork_mono_family()
+        hdr_px = max(8, int(h * 0.085))
+        pad_x = max(14.0, h * 0.105)
+        top_y = rect.top() + max(18.0, h * 0.150)
+        local_label = tr("fs_contour_header")
+        time_txt = now.strftime("%H:%M:%S")
+        date_txt = now.strftime("%Y.%m.%d")
+        avail_hdr = max(40.0, rect.width() - 2.0 * pad_x)
+        while hdr_px > 7:
+            hf_t = QFont(serif)
+            hf_t.setPixelSize(hdr_px)
+            hf_t.setWeight(QFont.Weight.DemiBold)
+            hf_t.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, max(1.0, hdr_px * 0.12))
+            tf_t = QFont(mono)
+            tf_t.setPixelSize(hdr_px)
+            tf_t.setWeight(QFont.Weight.DemiBold)
+            wl = QFontMetricsF(hf_t).horizontalAdvance(local_label)
+            wd = QFontMetricsF(hf_t).horizontalAdvance(date_txt)
+            wt = QFontMetricsF(tf_t).horizontalAdvance(time_txt)
+            if wl + wd + wt + max(12.0, hdr_px * 0.9) <= avail_hdr:
+                break
+            hdr_px -= 1
+        hdr_font = QFont(serif)
+        hdr_font.setPixelSize(hdr_px)
+        hdr_font.setWeight(QFont.Weight.DemiBold)
+        hdr_font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, max(1.0, hdr_px * 0.12))
+        p.setFont(hdr_font)
+        hdr_c = QColor(pal["margin"])
+        hdr_c.setAlphaF(0.95)
+        p.setPen(hdr_c)
+        p.drawText(QPointF(rect.left() + pad_x, top_y), local_label)
+        tfont = QFont(mono)
+        tfont.setPixelSize(hdr_px)
+        tfont.setWeight(QFont.Weight.DemiBold)
+        p.setFont(tfont)
+        fmm = QFontMetricsF(tfont)
+        time_c = QColor(pal["labelColor"])
+        time_c.setAlphaF(0.95)
+        p.setPen(time_c)
+        tx = rect.right() - pad_x - fmm.horizontalAdvance(time_txt)
+        p.drawText(QPointF(tx, top_y), time_txt)
+        p.setFont(hdr_font)
+        p.setPen(hdr_c)
+        fmh = QFontMetricsF(hdr_font)
+        dx = tx - fmh.horizontalAdvance(date_txt) - max(10.0, hdr_px * 0.7)
+        p.drawText(QPointF(dx, top_y), date_txt)
+        hy = top_y + max(6.0, h * 0.036)
+        hc = QColor(pal["margin"])
+        hc.setAlphaF(0.55)
+        p.setPen(QPen(hc, max(0.9, h * 0.004)))
+        p.drawLine(QPointF(rect.left() + pad_x, hy), QPointF(rect.right() - pad_x, hy))
+        midx = rect.center().x()
+        ac = QColor(pal["accent"])
+        p.setBrush(ac)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.drawPolygon(QPolygonF([
+            QPointF(midx, hy - h * 0.012),
+            QPointF(midx + h * 0.018, hy),
+            QPointF(midx, hy + h * 0.012),
+            QPointF(midx - h * 0.018, hy),
+        ]))
+        main_top = hy + max(8.0, h * 0.045)
+        main_bottom = rect.bottom() - max(8.0, h * 0.045)
+        if self._expired:
+            if self._blink_visible:
+                self._paint_expired(p, rect, main_top, main_bottom, dark, pal)
+            p.end()
+            return
+        total = max(0, int(self._total_seconds))
+        days = total // 86400
+        hours = (total % 86400) // 3600
+        mins = (total % 3600) // 60
+        secs = total % 60
+        groups = [
+            (str(days), tr("cd_unit_day")),
+            ("%02d" % hours, tr("cd_unit_hour")),
+            ("%02d" % mins, tr("cd_unit_minute")),
+            ("%02d" % secs, tr("cd_unit_second")),
+        ]
+        self._paint_groups(p, rect, pad_x, main_top, main_bottom, groups, now, dark, pal)
+        p.end()
 
 
 class _StaysOnTopComboBox(QComboBox):
@@ -23216,81 +25003,6 @@ class _StaysOnTopComboBox(QComboBox):
                     self.setCurrentIndex(min(self.count() - 1, self.currentIndex() + 1))
         else:
             super().keyPressEvent(event)
-
-
-class SkyPresetDialog(QDialog):
-    SKY_PRESETS = ['ultra', 'high', 'medium', 'low']
-    AURORA_PRESETS = ['ultra', 'high', 'medium', 'low']
-
-    @classmethod
-    def presets_for(cls, is_aurora):
-        prefix = 'aurora' if is_aurora else 'sky'
-        ids = cls.AURORA_PRESETS if is_aurora else cls.SKY_PRESETS
-        return [(pid,
-                 tr('%s_preset_%s_name' % (prefix, pid)),
-                 tr('%s_preset_%s_desc' % (prefix, pid)),
-                 tr('%s_preset_%s_hw' % (prefix, pid))) for pid in ids]
-
-    def __init__(self, parent=None, current='high', bg_label='天空'):
-        super().__init__(parent)
-        self._bg_label = bg_label
-        self.setWindowTitle(f'{bg_label}背景 · 画质选择')
-        self.setModal(True)
-        self.result_preset = current
-        dark = is_system_dark()
-        tc = {
-            'bg': '#1E1E24' if dark else '#F5F5F5',
-            'text': '#E8E8E8' if dark else '#1D1D1F',
-            'hint': '#9AA0A6' if dark else '#666666',
-            'sub': '#6B7280' if dark else '#888888',
-            'cancel_bg': '#3A3A3A' if dark else '#D0D0D0',
-            'cancel_text': 'white' if dark else '#333333',
-        }
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(20, 18, 20, 18)
-        layout.setSpacing(10)
-        title = QLabel(f'选择{bg_label}背景渲染画质')
-        title.setStyleSheet(f'font-size:15px;font-weight:bold;color:{tc["text"]};')
-        layout.addWidget(title)
-        is_aurora = bg_label == '极光'
-        hint_text = ('不同画质影响极光帘幕层数、fbm 噪声、bloom 泛光等特效。\n若运行卡顿请降档；随时可在右下角设置区切换。'
-                     if is_aurora else
-                     '不同画质影响云层光线步进、光阴影、god rays 与 bloom 泛光等特效。\n若运行卡顿请降档；随时可在右下角设置区切换。')
-        hint = QLabel(hint_text)
-        hint.setWordWrap(True)
-        hint.setStyleSheet(f'color:{tc["hint"]};font-size:11px;')
-        layout.addWidget(hint)
-        presets = self.presets_for(is_aurora)
-        self._buttons = []
-        for key, name, desc, hw in presets:
-            btn = QRadioButton(f'{name}　—　{desc}')
-            btn.setStyleSheet(f'color:{tc["text"]};font-size:12px;padding:4px;')
-            btn.toggled.connect(lambda checked, k=key: self._on_toggled(checked, k))
-            hw_lbl = QLabel(f'　　{hw}')
-            hw_lbl.setStyleSheet(f'color:{tc["sub"]};font-size:10px;padding-left:20px;')
-            layout.addWidget(btn)
-            layout.addWidget(hw_lbl)
-            self._buttons.append((btn, key))
-        for btn, key in self._buttons:
-            if key == current:
-                btn.setChecked(True)
-                break
-        btn_row = QHBoxLayout()
-        btn_row.addStretch()
-        ok_btn = QPushButton('确定')
-        ok_btn.setStyleSheet('background:#3498db;color:white;border-radius:4px;padding:6px 18px;')
-        ok_btn.clicked.connect(self.accept)
-        cancel_btn = QPushButton('取消')
-        cancel_btn.setStyleSheet(f'background:{tc["cancel_bg"]};color:{tc["cancel_text"]};border-radius:4px;padding:6px 18px;')
-        cancel_btn.clicked.connect(self.reject)
-        btn_row.addWidget(cancel_btn)
-        btn_row.addWidget(ok_btn)
-        layout.addLayout(btn_row)
-        self.setStyleSheet(f'background-color:{tc["bg"]};')
-
-    def _on_toggled(self, checked, key):
-        if checked:
-            self.result_preset = key
 
 
 def _make_rounded_pixmap(pm, radius):
@@ -23378,17 +25090,17 @@ class FullscreenAppearanceDialog(QDialog):
         ('low', '低画质', '最低负载，老旧设备', ''),
     ]
     BG_DESCRIPTIONS = {
-        'stars': '缓缓流动的星点与淡云',
-        'particles': '跟随鼠标的光影粒子',
-        'aurora': '多层体积光幕，GPU 着色器渲染',
-        'sky': '全天候天空：日月星辰、月相与云层，GPU 着色器渲染',
+        'ink': '水墨晕染与流体层叠',
+        'prism': '玻璃棱面与折射光带',
+        'clockwork': '机械时光与精密机芯',
+        'contour': '等高流线与地形层次',
         'tide': '海浪波纹与潮汐光影',
     }
     BG_QUALITY_SUPPORT = {
-        'stars': True, 'particles': True, 'aurora': True, 'sky': True, 'tide': False,
+        'ink': True, 'prism': True, 'clockwork': True, 'contour': True, 'tide': False,
     }
     BG_FPS_SUPPORT = {
-        'stars': True, 'particles': True, 'aurora': True, 'sky': True, 'tide': False,
+        'ink': True, 'prism': True, 'clockwork': True, 'contour': True, 'tide': False,
     }
 
     def __init__(self, window, parent=None):
@@ -23457,14 +25169,17 @@ class FullscreenAppearanceDialog(QDialog):
         pm = None
         wgt = None
         try:
-            if key == 'sky':
-                wgt = SkyBackgroundWidget()
-            elif key == 'aurora':
-                wgt = AuroraBackgroundWidget()
-            elif key == 'tide':
+            if key == 'tide':
                 wgt = TideBackgroundWidget()
-            elif key in ('stars', 'particles'):
-                wgt = DynamicWallpaperWidget(wallpaper_type=key)
+            elif key in ('ink', 'prism', 'clockwork', 'contour'):
+                cls = {
+                    'ink': InkFlowBackgroundWidget,
+                    'prism': PrismGlassBackgroundWidget,
+                    'clockwork': ClockworkBackgroundWidget,
+                    'contour': ContourBackgroundWidget,
+                }.get(key)
+                if cls is not None:
+                    wgt = cls()
             else:
                 entry = self.window.master.dynamic_bg_classes.get(key)
                 cls = entry.get('class') if isinstance(entry, dict) else entry
@@ -23538,7 +25253,7 @@ class FullscreenAppearanceDialog(QDialog):
         self._bg_cards = {}
         default_sel = getattr(self.window, 'temp_fullscreen_bg', None)
         if default_sel not in registry:
-            default_sel = 'stars'
+            default_sel = 'tide'
         grid = QGridLayout()
         grid.setSpacing(12)
         for i, (key, name) in enumerate(registry.items()):
@@ -23664,18 +25379,12 @@ class FullscreenAppearanceDialog(QDialog):
         self.gpu_check.setVisible(False)
         if not quality_ok:
             return
-        if key == 'sky':
-            presets = SkyPresetDialog.presets_for(False)
-        elif key == 'aurora':
-            presets = SkyPresetDialog.presets_for(True)
-        else:
-            presets = self.GENERIC_PRESETS
+        presets = self.GENERIC_PRESETS
         curr = self.window._get_bg_quality(key)
         checked_any = False
         for pkey, pname, pdesc, phw in presets:
-            if presets is self.GENERIC_PRESETS:
-                pname = tr("fs_quality_" + pkey)
-                pdesc = tr("fs_quality_" + pkey + "_desc")
+            pname = tr("fs_quality_" + pkey)
+            pdesc = tr("fs_quality_" + pkey + "_desc")
             btn = QRadioButton(f"{pname} — {pdesc}")
             if pkey == curr:
                 btn.setChecked(True)
@@ -23693,17 +25402,9 @@ class FullscreenAppearanceDialog(QDialog):
         self.fps_combo.blockSignals(True)
         self.fps_combo.setCurrentIndex(0 if fps <= 30 else (1 if fps <= 60 else 2))
         self.fps_combo.blockSignals(False)
-        need_gpu = key in ('aurora', 'sky') and not getattr(self.window.master, 'enable_gpu_acceleration', False)
-        self.gpu_hint.setVisible(need_gpu)
-        self.gpu_check.setVisible(need_gpu)
 
     def _on_enter_fullscreen(self):
         key = self.selected_bg
-        if key in ("aurora", "sky") and self.gpu_check.isVisible():
-            if not self.gpu_check.isChecked():
-                QMessageBox.warning(self, tr("fs_need_gpu_title"),
-                                    tr("fs_need_gpu_body"))
-                return
         if self.BG_QUALITY_SUPPORT.get(key, True):
             preset = 'high'
             for pkey, btn in self._preset_buttons.items():
@@ -23721,11 +25422,6 @@ class FullscreenAppearanceDialog(QDialog):
         self.window.project.graphics_preset = preset
         self.window.project.dynamic_quality = preset
         self.window.project.dynamic_fps = fps
-        if key in ("aurora", "sky") and self.gpu_check.isVisible() and self.gpu_check.isChecked():
-            if not getattr(self.window.master, 'enable_gpu_acceleration', False):
-                self.window.master.enable_gpu_acceleration = True
-                if hasattr(self.window.master, 'chk_gpu_accel'):
-                    self.window.master.chk_gpu_accel.setChecked(True)
         try:
             self.window.master.save_config(force=True)
         except Exception:
@@ -23748,10 +25444,9 @@ class FullscreenAppearanceDialog(QDialog):
 
 class FullscreenSettingsPanel(QWidget):
     def __init__(self, parent=None, window=None):
-        super().__init__(parent, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
-                         | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.WindowDoesNotAcceptFocus)
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        super().__init__(parent)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.window = window
         self._editing = False
         self.setFixedWidth(250)
@@ -23820,7 +25515,7 @@ class FullscreenSettingsPanel(QWidget):
         if self.opacity_effect.opacity() >= 0.99:
             self._hover_timer.stop()
             return
-        if self.frameGeometry().contains(QCursor.pos()):
+        if QRect(self.mapToGlobal(QPoint(0, 0)), self.size()).contains(QCursor.pos()):
             self._restore_visible()
 
     def _restore_visible(self):
@@ -25104,252 +26799,6 @@ def _pick_condensed_font():
     return "Microsoft YaHei"
 
 
-class BoardingPassWidget(QWidget):
-    _bg_pixmap = None
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._name = ""
-        self._sub_text = ""
-        self._total_seconds = 0
-        self._expired = False
-        self._expired_text = tr("expired_short")
-        self._text_color = QColor(40, 50, 70)
-        self._sub_color = QColor(90, 120, 160, 220)
-        self._accent_color = QColor(120, 180, 240)
-        self._poem = ""
-        self._load_bg_pixmap()
-        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
-
-    @classmethod
-    def _load_bg_pixmap(cls):
-        if cls._bg_pixmap is not None:
-            return
-        for ext in (".jpg", ".png"):
-            path = resource_path(os.path.join("data", "backgrounds", "boarding_pass" + ext))
-            if os.path.exists(path):
-                pm = QPixmap(path)
-                if not pm.isNull():
-                    cls._bg_pixmap = pm
-                    return
-
-    def setPoem(self, poem):
-        self._poem = poem or ""
-        self.update()
-
-    def setContent(self, name, sub_text, total_seconds, expired=False, expired_text=None):
-        name = name or ""
-        sub_text = sub_text or ""
-        total_seconds = max(0, int(total_seconds or 0))
-        expired = bool(expired)
-        expired_text = expired_text or tr("expired_short")
-        if (name == self._name and sub_text == self._sub_text
-                and total_seconds == self._total_seconds
-                and expired == self._expired and expired_text == self._expired_text):
-            return
-        self._name = name
-        self._sub_text = sub_text
-        self._total_seconds = total_seconds
-        self._expired = expired
-        self._expired_text = expired_text
-        self.update()
-
-    def setColors(self, text_color, sub_color, accent_color):
-        if text_color:
-            self._text_color = QColor(text_color) if isinstance(text_color, str) else text_color
-        if sub_color:
-            self._sub_color = QColor(sub_color) if isinstance(sub_color, str) else sub_color
-        if accent_color:
-            self._accent_color = QColor(accent_color) if isinstance(accent_color, str) else accent_color
-        self.update()
-
-    def _format_time(self):
-        d = self._total_seconds // 86400
-        r = self._total_seconds % 86400
-        h = r // 3600
-        r %= 3600
-        m = r // 60
-        s = r % 60
-        return (d, h, m, s)
-
-    def _draw_plane_icon(self, painter, cx, cy, size, color):
-        painter.save()
-        painter.translate(cx, cy)
-        sc = size / 24.0
-        painter.scale(sc, sc)
-        pen = QPen(color, 1.6)
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-        painter.setPen(pen)
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        path = QPainterPath()
-        path.moveTo(0, -10)
-        path.cubicTo(2.2, -8, 2.2, -2, 1.2, 0)
-        path.lineTo(10, 4)
-        path.lineTo(10, 6.2)
-        path.lineTo(1.2, 4.2)
-        path.lineTo(0.4, 8)
-        path.lineTo(3.2, 10)
-        path.lineTo(3.2, 11)
-        path.lineTo(-3.2, 11)
-        path.lineTo(-3.2, 10)
-        path.lineTo(-0.4, 8)
-        path.lineTo(-1.2, 4.2)
-        path.lineTo(-10, 6.2)
-        path.lineTo(-10, 4)
-        path.lineTo(-1.2, 0)
-        path.cubicTo(-2.2, -2, -2.2, -8, 0, -10)
-        painter.drawPath(path)
-        painter.restore()
-
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
-        w, h = self.width(), self.height()
-        if w < 20 or h < 20:
-            return
-        radius = 14
-        rect = QRectF(1, 1, w - 2, h - 2)
-
-        clip_path = QPainterPath()
-        clip_path.addRoundedRect(rect, radius, radius)
-        painter.save()
-        painter.setClipPath(clip_path)
-        if self._bg_pixmap and not self._bg_pixmap.isNull():
-            painter.drawPixmap(rect, self._bg_pixmap, QRectF(0, 0, self._bg_pixmap.width(), self._bg_pixmap.height()))
-        else:
-            grad = QLinearGradient(0, 0, w, h)
-            grad.setColorAt(0, QColor(245, 248, 252))
-            grad.setColorAt(1, QColor(220, 232, 245))
-            painter.fillRect(rect, grad)
-        glassGrad = QLinearGradient(0, 0, w, h)
-        glassGrad.setColorAt(0, QColor(248, 250, 255, 210))
-        glassGrad.setColorAt(0.5, QColor(238, 244, 252, 200))
-        glassGrad.setColorAt(1, QColor(228, 238, 250, 205))
-        painter.fillRect(rect, glassGrad)
-        grad_top = QLinearGradient(0, 0, 0, h * 0.5)
-        grad_top.setColorAt(0, QColor(255, 255, 255, 120))
-        grad_top.setColorAt(1, QColor(255, 255, 255, 0))
-        painter.fillRect(rect, grad_top)
-        sideGrad = QLinearGradient(0, 0, w, 0)
-        sideGrad.setColorAt(0, QColor(255, 228, 195, 28))
-        sideGrad.setColorAt(1, QColor(195, 218, 255, 28))
-        painter.fillRect(rect, sideGrad)
-        painter.restore()
-
-        painter.setPen(QPen(QColor(255, 255, 255, 200), 1))
-        painter.setBrush(Qt.BrushStyle.NoBrush)
-        painter.drawRoundedRect(rect.adjusted(0.5, 0.5, -0.5, -0.5), radius, radius)
-        painter.setPen(QPen(QColor(120, 150, 190, 80), 1))
-        painter.drawRoundedRect(rect.adjusted(1.5, 1.5, -1.5, -1.5), radius - 1, radius - 1)
-
-        tear_x = int(w * 0.44)
-        pen = QPen(QColor(120, 140, 170, 140), 1, Qt.PenStyle.DashLine)
-        pen.setDashPattern([3, 4])
-        painter.setPen(pen)
-        painter.drawLine(tear_x, 10, tear_x, h - 10)
-        self._draw_plane_icon(painter, tear_x, h / 2, min(20, h * 0.34), QColor(80, 120, 170, 210))
-
-        left_rect = QRectF(14, 6, tear_x - 22, h - 12)
-        name_size = max(11, int(h * 0.34))
-        sub_size = max(9, int(h * 0.20))
-        name_font = QFont("Microsoft YaHei", name_size)
-        name_font.setBold(True)
-        name_font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality)
-        painter.setFont(name_font)
-        if self._sub_text:
-            name_rect = QRectF(left_rect.x(), left_rect.y(), left_rect.width(), left_rect.height() * 0.62)
-        else:
-            name_rect = QRectF(left_rect.x(), left_rect.y(), left_rect.width(), left_rect.height())
-        painter.setPen(QColor(0, 0, 0, 60))
-        painter.drawText(QRectF(name_rect.x() + 1, name_rect.y() + 1, name_rect.width(), name_rect.height()),
-                         Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self._name)
-        painter.setPen(self._text_color)
-        painter.drawText(name_rect,
-                         Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self._name)
-
-        if self._sub_text:
-            sub_font = QFont("Microsoft YaHei", sub_size)
-            sub_font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality)
-            painter.setFont(sub_font)
-            painter.setPen(self._sub_color)
-            painter.drawText(QRectF(left_rect.x(), left_rect.y() + left_rect.height() * 0.58, left_rect.width(), left_rect.height() * 0.42),
-                             Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self._sub_text)
-
-        right_rect = QRectF(tear_x + 14, 6, w - tear_x - 26, h - 12)
-        if self._expired:
-            exp_font = QFont("Microsoft YaHei", max(13, int(h * 0.34)))
-            exp_font.setBold(True)
-            painter.setFont(exp_font)
-            painter.setPen(QColor(0, 0, 0, 90))
-            painter.drawText(QRectF(right_rect.x() + 1, right_rect.y() + 1, right_rect.width(), right_rect.height()),
-                             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, self._expired_text)
-            painter.setPen(QColor("#e06c75"))
-            painter.drawText(right_rect, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, self._expired_text)
-            return
-
-        d_val, h_val, m_val, s_val = self._format_time()
-        units = [(tr("cd_unit_day"), d_val), (tr("cd_unit_hour"), h_val),
-                 (tr("cd_unit_minute"), m_val), (tr("cd_unit_second"), s_val)]
-        texts = [f"{val:02d}" for _, val in units]
-        n_blocks = 4
-        gap = 3
-        avail_w = right_rect.width()
-        weights = [len(t) for t in texts]
-        weight_sum = float(sum(weights))
-        block_ws = [(avail_w - gap * (n_blocks - 1)) * wt / weight_sum for wt in weights]
-        num_size = max(10, int(h * 0.34))
-        unit_size = max(6, int(h * 0.13))
-        num_font = QFont("Consolas", num_size)
-        num_font.setBold(True)
-        num_font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality)
-        fm = QFontMetrics(num_font)
-        need_scale = 1.0
-        for t, bw in zip(texts, block_ws):
-            tw = fm.horizontalAdvance(t)
-            if tw > bw - 8:
-                need_scale = min(need_scale, (bw - 8) / tw)
-        if need_scale < 1.0:
-            num_size = max(7, int(num_size * need_scale))
-            num_font = QFont("Consolas", num_size)
-            num_font.setBold(True)
-            num_font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality)
-        unit_font = QFont("Microsoft YaHei", unit_size)
-        card_h = right_rect.height() * 0.72
-        bx = right_rect.x()
-        for (unit, val), text, block_w in zip(units, texts, block_ws):
-            by = right_rect.y()
-            card_rect = QRectF(bx, by, block_w, card_h)
-            painter.setPen(QPen(QColor(255, 255, 255, 95), 0.8))
-            painter.setBrush(QColor(255, 255, 255, 55))
-            painter.drawRoundedRect(card_rect, 4, 4)
-            painter.setPen(QPen(QColor(120, 150, 200, 40), 0.5))
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.drawRoundedRect(card_rect.adjusted(0.5, 0.5, -0.5, -0.5), 3.5, 3.5)
-            painter.setFont(num_font)
-            painter.setPen(QColor(0, 0, 0, 70))
-            painter.drawText(card_rect.adjusted(0, 1, 1, 1),
-                             Qt.AlignmentFlag.AlignCenter, text)
-            painter.setPen(self._text_color)
-            painter.drawText(card_rect,
-                             Qt.AlignmentFlag.AlignCenter, text)
-            unit_rect = QRectF(bx, card_rect.bottom() + 2, block_w, right_rect.height() - card_h - 2)
-            painter.setFont(unit_font)
-            painter.setPen(self._sub_color)
-            painter.drawText(unit_rect, Qt.AlignmentFlag.AlignCenter, unit)
-            bx += block_w + gap
-
-        if self._poem:
-            poem_font = QFont("Microsoft YaHei", max(5, int(h * 0.09)))
-            poem_font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality)
-            painter.setFont(poem_font)
-            painter.setPen(QColor(120, 130, 150, 200))
-            poem_rect = QRectF(left_rect.x(), h - max(8, int(h * 0.10)) - 4, left_rect.width() * 0.92, max(8, int(h * 0.10)))
-            painter.drawText(poem_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, self._poem)
-
-
 class FullscreenCountdownWidget(QWidget):
     value_changed = pyqtSignal(float)
 
@@ -26203,8 +27652,7 @@ class FullscreenEditToolbar(QWidget):
         lay.addWidget(self.lbl_opacity_value)
         lay.addSpacing(6)
         self.elem_names = {"name": tr("fs_tb_name"), "static_text": tr("fs_tb_text"), "countdown": tr("countdown_elem"),
-                           "weather": tr("fs_tb_weather"), "pomodoro": tr("fs_tb_pomodoro"), "poem": tr("fs_tb_poem"),
-                           "boarding_pass": tr("fs_tb_boarding")}
+                           "weather": tr("fs_tb_weather"), "pomodoro": tr("fs_tb_pomodoro"), "poem": tr("fs_tb_poem")}
         self._checks = {}
         for elem_id, label in self.elem_names.items():
             cb = AnimatedCheckBox(label)
@@ -26400,11 +27848,11 @@ def _arc_point(center, radius, deg):
     return QPointF(center.x() + radius * math.cos(rad), center.y() - radius * math.sin(rad))
 
 
-def flat_palette(dark):
+def flat_palette(dark, opaque=False):
     if dark:
         return {
             "dark": True,
-            "surface": QColor(22, 25, 34, 238),
+            "surface": QColor(22, 25, 34, 255 if opaque else 238),
             "ink": QColor(241, 244, 249),
             "dim": QColor(241, 244, 249, 142),
             "line": QColor(255, 255, 255, 34),
@@ -26412,12 +27860,23 @@ def flat_palette(dark):
         }
     return {
         "dark": False,
-        "surface": QColor(255, 255, 255, 242),
+        "surface": QColor(255, 255, 255, 255 if opaque else 242),
         "ink": QColor(17, 19, 26),
         "dim": QColor(17, 19, 26, 128),
         "line": QColor(17, 19, 26, 30),
         "track": QColor(17, 19, 26, 26),
     }
+
+
+def float_card_opaque(widget):
+    try:
+        win = widget.window()
+        fn = getattr(win, "_opacity_value", None)
+        if callable(fn):
+            return bool(fn() >= 0.999)
+    except Exception:
+        pass
+    return False
 
 
 def flat_contrast_ink(color):
@@ -26716,57 +28175,6 @@ def paint_project_background(painter, rect, project, material, radius, image_pix
 
 def paint_dynamic_preview_frame(painter, rect, bg_type):
     rnd = random.Random(20260912)
-    if bg_type == "sky":
-        grad = QLinearGradient(rect.topLeft(), rect.bottomLeft())
-        grad.setColorAt(0.0, QColor(92, 158, 216))
-        grad.setColorAt(0.55, QColor(150, 198, 235))
-        grad.setColorAt(1.0, QColor(205, 230, 246))
-        painter.fillRect(rect, grad)
-        painter.setPen(Qt.PenStyle.NoPen)
-        for _ in range(6):
-            cx = rect.x() + rnd.uniform(0.15, 0.85) * rect.width()
-            cy = rect.y() + rnd.uniform(0.12, 0.72) * rect.height()
-            span = rect.width() * rnd.uniform(0.14, 0.24)
-            for k in range(3):
-                ex = cx + (k - 1) * span * 0.42
-                ey = cy + (k - 1) * rect.height() * 0.02
-                er = span * rnd.uniform(0.5, 0.7)
-                g = QRadialGradient(QPointF(ex, ey), er)
-                g.setColorAt(0.0, QColor(255, 255, 255, 130))
-                g.setColorAt(0.6, QColor(255, 255, 255, 70))
-                g.setColorAt(1.0, QColor(255, 255, 255, 0))
-                painter.setBrush(QBrush(g))
-                painter.drawEllipse(QPointF(ex, ey), er, er * 0.44)
-        return
-    if bg_type == "aurora":
-        base = QLinearGradient(rect.topLeft(), rect.bottomLeft())
-        base.setColorAt(0.0, QColor(3, 6, 16))
-        base.setColorAt(1.0, QColor(8, 14, 30))
-        painter.fillRect(rect, base)
-        painter.setPen(Qt.PenStyle.NoPen)
-        for x0, hue, peak in ((0.08, 130, 120), (0.32, 172, 100), (0.54, 268, 105), (0.74, 315, 80)):
-            bw = rect.width() * 0.20
-            bx = rect.x() + rect.width() * x0
-            top_y = rect.y() + rect.height() * 0.03
-            bot_y = rect.y() + rect.height() * 0.9
-            strips = 64
-            sw = bw / strips
-            for i in range(strips):
-                t = (i + 0.5) / strips
-                falloff = math.sin(math.pi * t)
-                alpha = int(peak * falloff * falloff)
-                if alpha <= 1:
-                    continue
-                sx = bx + bw * t
-                st = top_y + rect.height() * 0.05 * math.sin(math.pi * t * 1.2)
-                sb = bot_y - rect.height() * 0.06 * math.cos(math.pi * t * 0.9)
-                band = QLinearGradient(QPointF(sx, st), QPointF(sx, sb))
-                band.setColorAt(0.0, QColor.fromHsv(hue, 230, 240, alpha))
-                band.setColorAt(0.35, QColor.fromHsv(hue, 215, 205, int(alpha * 0.7)))
-                band.setColorAt(1.0, QColor.fromHsv(hue, 200, 170, 0))
-                painter.setBrush(QBrush(band))
-                painter.drawRect(QRectF(sx - sw * 0.5, st, sw + 0.5, sb - st))
-        return
     if bg_type == "tide":
         grad = QLinearGradient(rect.topLeft(), rect.bottomLeft())
         grad.setColorAt(0.0, QColor(14, 46, 82))
@@ -26782,9 +28190,9 @@ def paint_dynamic_preview_frame(painter, rect, bg_type):
             for s in range(3):
                 sx = rect.left() + s * seg
                 wave.quadTo(sx + seg * 0.25, wy - rect.height() * 0.05,
-                                 sx + seg * 0.5, wy)
+                            sx + seg * 0.5, wy)
                 wave.quadTo(sx + seg * 0.75, wy + rect.height() * 0.05,
-                                 sx + seg, wy)
+                            sx + seg, wy)
             wave.lineTo(rect.right(), rect.bottom())
             wave.lineTo(rect.left(), rect.bottom())
             wave.closeSubpath()
@@ -26794,39 +28202,28 @@ def paint_dynamic_preview_frame(painter, rect, bg_type):
             painter.setBrush(QBrush(wg))
             painter.drawPath(wave)
         return
-    if bg_type == "particles":
-        painter.fillRect(rect, QColor(10, 12, 22))
-        painter.setPen(Qt.PenStyle.NoPen)
-        for _ in range(46):
-            x = rect.x() + rnd.random() * rect.width()
-            y = rect.y() + rnd.random() * rect.height()
-            r = 1.5 + rnd.random() * 3.5
-            c = QColor.fromHsv(rnd.choice((190, 210, 265, 320)), 170, 255, 120)
-            g = QRadialGradient(QPointF(x, y), r * 2.4)
-            g.setColorAt(0.0, c)
-            g.setColorAt(1.0, QColor(c.red(), c.green(), c.blue(), 0))
-            painter.setBrush(QBrush(g))
-            painter.drawEllipse(QPointF(x, y), r * 2.4, r * 2.4)
+    if bg_type in ("ink", "prism", "clockwork", "contour"):
+        pm = _DYNAMIC_PREVIEW_CACHE.get(bg_type)
+        if pm is None:
+            path = os.path.join(resource_path("data"), "fullscreen_previews", "%s.png" % bg_type)
+            pm = QPixmap(path) if os.path.isfile(path) else QPixmap()
+            _DYNAMIC_PREVIEW_CACHE[bg_type] = pm
+        if not pm.isNull():
+            painter.save()
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            painter.drawPixmap(rect, pm, QRectF(pm.rect()))
+            painter.restore()
+            return
+        grad = QLinearGradient(rect.topLeft(), rect.bottomRight())
+        grad.setColorAt(0.0, QColor(10, 15, 21))
+        grad.setColorAt(0.55, QColor(16, 26, 34))
+        grad.setColorAt(1.0, QColor(11, 18, 25))
+        painter.fillRect(rect, grad)
         return
     grad = QLinearGradient(rect.topLeft(), rect.bottomLeft())
-    grad.setColorAt(0.0, QColor(8, 12, 30))
-    grad.setColorAt(1.0, QColor(2, 4, 12))
+    grad.setColorAt(0.0, QColor(14, 46, 82))
+    grad.setColorAt(1.0, QColor(4, 14, 32))
     painter.fillRect(rect, grad)
-    painter.setPen(Qt.PenStyle.NoPen)
-    for _ in range(120):
-        x = rect.x() + rnd.random() * rect.width()
-        y = rect.y() + rnd.random() * rect.height()
-        r = 0.6 + rnd.random() * 1.4
-        painter.setBrush(QColor(255, 255, 255, rnd.randint(90, 230)))
-        painter.drawEllipse(QPointF(x, y), r, r)
-    for _ in range(4):
-        x = rect.x() + rnd.uniform(0.1, 0.9) * rect.width()
-        y = rect.y() + rnd.uniform(0.1, 0.9) * rect.height()
-        g = QRadialGradient(QPointF(x, y), 5.0)
-        g.setColorAt(0.0, QColor(255, 255, 255, 200))
-        g.setColorAt(1.0, QColor(255, 255, 255, 0))
-        painter.setBrush(QBrush(g))
-        painter.drawEllipse(QPointF(x, y), 5.0, 5.0)
 
 
 class _MenuDangerRow(QWidget):
@@ -29102,8 +30499,6 @@ class CountdownWindow(QWidget):
         self.drag_hint_label.hide()
         if self.fullscreen_flip_clock:
             self.fullscreen_flip_clock.hide()
-        if self.boarding_pass_widget:
-            self.boarding_pass_widget.hide()
         self.tick_timer.setInterval(250)
         self._apply_fullscreen_layout()
         self._apply_plugin_render_pipeline()
@@ -29112,8 +30507,6 @@ class CountdownWindow(QWidget):
         self.countdown_label.show()
         if self.fullscreen_flip_clock:
             self.fullscreen_flip_clock.hide()
-        if self.boarding_pass_widget:
-            self.boarding_pass_widget.hide()
         self._update_tick_interval()
         self.apply_custom_layout(skip_style=False)
         self._apply_plugin_render_pipeline()
@@ -29126,8 +30519,14 @@ class CountdownWindow(QWidget):
         current_bg = getattr(self, 'temp_fullscreen_bg', self.project.dynamic_bg_type) if self.is_fullscreen else "default"
         layouts = self.project.fullscreen_layouts
         if current_bg == "tide":
-            if "tide" not in layouts or "boarding_pass" in layouts["tide"]:
+            if "tide" not in layouts:
                 layouts["tide"] = self._build_tide_fullscreen_layout()
+        elif current_bg == "clockwork":
+            if "clockwork" not in layouts:
+                layouts["clockwork"] = self._build_clockwork_fullscreen_layout()
+        elif current_bg == "contour":
+            if "contour" not in layouts:
+                layouts["contour"] = self._build_contour_fullscreen_layout()
         layout = layouts.get(current_bg) or layouts.get("default", {})
         if not layout:
             self._init_default_fullscreen_layout()
@@ -29139,107 +30538,74 @@ class CountdownWindow(QWidget):
             return
         QTimer.singleShot(0, self._layout_plugin_slots)
 
-        is_sky = (current_bg == "sky")
-
         name_cfg = layout.get("name", {})
-        if is_sky:
-            self.project_label.hide()
-            self.static_label.hide()
-            boarding_cfg = layout.get("boarding_pass", {})
-            if boarding_cfg.get("visible", True) and self.boarding_pass_widget:
-                total_sec = getattr(self, '_last_total_seconds', 0) or 0
-                self.boarding_pass_widget.setContent(
-                    self.project.name, "", total_sec,
-                    getattr(self, 'expired', False), self.project.expired_text)
-                bw = int(boarding_cfg.get("width", 0.42) * win_w)
-                bh = int(boarding_cfg.get("height", 0.15) * win_h)
-                bx = int(boarding_cfg.get("x", 0.24) * win_w) - bw // 2
-                by = int(boarding_cfg.get("y", 0.88) * win_h) - bh // 2
-                self.boarding_pass_widget.setGeometry(bx, by, bw, bh)
-                self.boarding_pass_widget.setColors(
-                    boarding_cfg.get("text_color"),
-                    boarding_cfg.get("sub_color"),
-                    boarding_cfg.get("accent_color"))
-                apply_widget_effect(self.boarding_pass_widget, boarding_cfg)
-                self.boarding_pass_widget.show()
-                self.boarding_pass_widget.raise_()
-                if not self._boarding_poem_timer.isActive():
-                    self._update_boarding_poem()
-                    self._boarding_poem_timer.start()
-            else:
-                self.boarding_pass_widget.hide()
-                self._boarding_poem_timer.stop()
+        if name_cfg.get("visible", True):
+            self.project_label.show()
+            font = QFont(self.master.global_font if self.master.current_theme != "system_native" else "Microsoft YaHei",
+                         max(12, name_cfg.get("font_size", 28)))
+            font.setBold(True)
+            font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality)
+            self.project_label.setFont(font)
+            self.project_label.setStyleSheet(
+                f"color: {name_cfg.get('color', '#FFFFFF')};"
+                f"background-color: {name_cfg.get('bg_color', 'rgba(0,0,0,0.25)')};"
+                f"border-radius: {name_cfg.get('bg_radius', 16)}px; border: none;"
+                f"font-family: \"{name_cfg.get('font_family') or font.family()}\";"
+                f"font-size: {name_cfg.get('font_size', 28)}pt;")
+            self.project_label.adjustSize()
+            nw = max(self.project_label.width(), int(name_cfg.get("width", 0.30) * win_w))
+            nh = max(self.project_label.height(), int(name_cfg.get("height", 0.08) * win_h))
+            nx = int(name_cfg.get("x", 0.5) * win_w) - nw // 2
+            ny = int(name_cfg.get("y", 0.06) * win_h) - nh // 2
+            self.project_label.setGeometry(nx, ny, nw, nh)
+            apply_widget_effect(self.project_label, name_cfg)
+            self.project_label.raise_()
         else:
-            if self.boarding_pass_widget:
-                self.boarding_pass_widget.hide()
-            self._boarding_poem_timer.stop()
-            if name_cfg.get("visible", True):
-                self.project_label.show()
-                font = QFont(self.master.global_font if self.master.current_theme != "system_native" else "Microsoft YaHei",
-                             max(12, name_cfg.get("font_size", 28)))
-                font.setBold(True)
-                font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality)
-                self.project_label.setFont(font)
-                self.project_label.setStyleSheet(
-                    f"color: {name_cfg.get('color', '#FFFFFF')};"
-                    f"background-color: {name_cfg.get('bg_color', 'rgba(0,0,0,0.25)')};"
-                    f"border-radius: {name_cfg.get('bg_radius', 16)}px; border: none;"
-                    f"font-family: \"{name_cfg.get('font_family') or font.family()}\";"
-                    f"font-size: {name_cfg.get('font_size', 28)}pt;")
-                self.project_label.adjustSize()
-                nw = max(self.project_label.width(), int(name_cfg.get("width", 0.30) * win_w))
-                nh = max(self.project_label.height(), int(name_cfg.get("height", 0.08) * win_h))
-                nx = int(name_cfg.get("x", 0.5) * win_w) - nw // 2
-                ny = int(name_cfg.get("y", 0.06) * win_h) - nh // 2
-                self.project_label.setGeometry(nx, ny, nw, nh)
-                apply_widget_effect(self.project_label, name_cfg)
-                self.project_label.raise_()
-            else:
-                self.project_label.hide()
+            self.project_label.hide()
 
-            static_cfg = layout.get("static_text", {})
-            if static_cfg.get("visible", True):
-                self.static_label.show()
-                font_size = max(10, static_cfg.get("font_size", 18))
-                self.static_label.setWordWrap(False)
-                font = QFont(self.master.global_font if self.master.current_theme != "system_native" else "Microsoft YaHei",
-                             font_size)
-                font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality)
+        static_cfg = layout.get("static_text", {})
+        if static_cfg.get("visible", True):
+            self.static_label.show()
+            font_size = max(10, static_cfg.get("font_size", 18))
+            self.static_label.setWordWrap(False)
+            font = QFont(self.master.global_font if self.master.current_theme != "system_native" else "Microsoft YaHei",
+                         font_size)
+            font.setStyleStrategy(QFont.StyleStrategy.PreferAntialias | QFont.StyleStrategy.PreferQuality)
+            self.static_label.setFont(font)
+            self.static_label.setStyleSheet(
+                f"color: {static_cfg.get('color', '#E0E0E0')};"
+                f"background-color: {static_cfg.get('bg_color', 'transparent')};"
+                f"border-radius: {static_cfg.get('bg_radius', 0)}px; border: none;"
+                f"font-family: \"{static_cfg.get('font_family') or font.family()}\";"
+                f"font-size: {font_size}pt;")
+            self.static_label.adjustSize()
+            avail = max(60, win_w - 12)
+            desired = self.static_label.sizeHint().width() + 4
+            cfg_w = int(static_cfg.get("width", 0.40) * win_w)
+            sw = min(max(desired, cfg_w), avail)
+            if desired > avail and font_size > 8:
+                fitted = max(8, int(font_size * avail / max(1, desired)))
+                font.setPointSize(fitted)
                 self.static_label.setFont(font)
                 self.static_label.setStyleSheet(
                     f"color: {static_cfg.get('color', '#E0E0E0')};"
                     f"background-color: {static_cfg.get('bg_color', 'transparent')};"
                     f"border-radius: {static_cfg.get('bg_radius', 0)}px; border: none;"
-                    f"font-family: \"{static_cfg.get('font_family') or font.family()}\";"
-                    f"font-size: {font_size}pt;")
+                    f"font-size: {fitted}pt;")
                 self.static_label.adjustSize()
-                avail = max(60, win_w - 12)
-                desired = self.static_label.sizeHint().width() + 4
-                cfg_w = int(static_cfg.get("width", 0.40) * win_w)
-                sw = min(max(desired, cfg_w), avail)
-                if desired > avail and font_size > 8:
-                    fitted = max(8, int(font_size * avail / max(1, desired)))
-                    font.setPointSize(fitted)
-                    self.static_label.setFont(font)
-                    self.static_label.setStyleSheet(
-                        f"color: {static_cfg.get('color', '#E0E0E0')};"
-                        f"background-color: {static_cfg.get('bg_color', 'transparent')};"
-                        f"border-radius: {static_cfg.get('bg_radius', 0)}px; border: none;"
-                        f"font-size: {fitted}pt;")
-                    self.static_label.adjustSize()
-                    sw = min(max(self.static_label.width(), cfg_w), avail)
-                sh = max(self.static_label.height(), int(static_cfg.get("height", 0.06) * win_h))
-                sx = int(static_cfg.get("x", 0.5) * win_w) - sw // 2
-                sy = int(static_cfg.get("y", 0.14) * win_h) - sh // 2
-                self.static_label.setGeometry(sx, sy, sw, sh)
-                apply_widget_effect(self.static_label, static_cfg)
-                self.static_label.raise_()
-            else:
-                self.static_label.hide()
+                sw = min(max(self.static_label.width(), cfg_w), avail)
+            sh = max(self.static_label.height(), int(static_cfg.get("height", 0.06) * win_h))
+            sx = int(static_cfg.get("x", 0.5) * win_w) - sw // 2
+            sy = int(static_cfg.get("y", 0.14) * win_h) - sh // 2
+            self.static_label.setGeometry(sx, sy, sw, sh)
+            apply_widget_effect(self.static_label, static_cfg)
+            self.static_label.raise_()
+        else:
+            self.static_label.hide()
 
         countdown_cfg = layout.get("countdown", {})
         _handles_cd = self._fullscreen_skin_handles_countdown()
-        if is_sky or _handles_cd:
+        if _handles_cd:
             if self.fullscreen_flip_clock:
                 self.fullscreen_flip_clock.hide()
             if _handles_cd:
@@ -29371,6 +30737,9 @@ class CountdownWindow(QWidget):
                 self.poem_label.start_animation(self.poem_label._full_text)
         else:
             self.poem_label.hide()
+        panel = getattr(self, "fullscreen_panel", None)
+        if panel is not None and panel.isVisible():
+            panel.raise_()
 
     def _update_fullscreen_flip_clock(self):
         flip_visible = self.fullscreen_flip_clock and self.fullscreen_flip_clock.isVisible()
@@ -29441,10 +30810,12 @@ class CountdownWindow(QWidget):
         if not self.project.fullscreen_layout:
             self.project.fullscreen_layout = default_layout
         self.project.fullscreen_layouts.setdefault("default", default_layout)
-        self.project.fullscreen_layouts.setdefault("aurora", json.loads(json.dumps(default_layout)))
-        self.project.fullscreen_layouts.setdefault("sky", self._build_sky_fullscreen_layout())
-        if "tide" not in self.project.fullscreen_layouts or "boarding_pass" in self.project.fullscreen_layouts.get("tide", {}):
+        if "tide" not in self.project.fullscreen_layouts:
             self.project.fullscreen_layouts["tide"] = self._build_tide_fullscreen_layout()
+        if "clockwork" not in self.project.fullscreen_layouts:
+            self.project.fullscreen_layouts["clockwork"] = self._build_clockwork_fullscreen_layout()
+        if "contour" not in self.project.fullscreen_layouts:
+            self.project.fullscreen_layouts["contour"] = self._build_contour_fullscreen_layout()
 
     def _build_default_fullscreen_layout(self):
         is_dark = self.master.theme.is_dark if hasattr(self.master, 'theme') else is_system_dark()
@@ -29532,23 +30903,6 @@ class CountdownWindow(QWidget):
         }
         return layout
 
-    def _build_sky_fullscreen_layout(self):
-        layout = self._build_default_fullscreen_layout()
-        layout["name"]["visible"] = False
-        layout["static_text"]["visible"] = False
-        layout["countdown"]["visible"] = False
-        layout["boarding_pass"] = {
-            "visible": True, "x": 0.24, "y": 0.88,
-            "width": 0.42, "height": 0.15,
-            "text_color": "#28344A",
-            "sub_color": "rgba(90,120,160,0.88)",
-            "accent_color": "#78B4F0",
-        }
-        layout["pomodoro"]["visible"] = False
-        layout["poem"]["visible"] = False
-        layout["weather"]["visible"] = False
-        return layout
-
     def _build_tide_fullscreen_layout(self):
         layout = self._build_default_fullscreen_layout()
         layout["name"]["visible"] = False
@@ -29557,6 +30911,70 @@ class CountdownWindow(QWidget):
         layout["pomodoro"]["visible"] = False
         layout["poem"]["visible"] = False
         layout["weather"]["visible"] = False
+        return layout
+
+    def _build_clockwork_fullscreen_layout(self):
+        layout = self._build_default_fullscreen_layout()
+        theme = getattr(self.master, "theme", None)
+        dark = bool(getattr(theme, "is_dark", is_system_dark()))
+        if dark:
+            name_color = "#EAD7AE"
+            static_color = "#B79B63"
+        else:
+            name_color = "#3A2E1E"
+            static_color = "#7C6A4E"
+        layout["name"].update({
+            "visible": True, "x": 0.30, "y": 0.16, "width": 0.40, "height": 0.08,
+            "font_size": 22, "color": name_color, "bg_color": "transparent", "bg_radius": 0,
+            "stroke_color": "transparent", "stroke_width": 0,
+            "shadow_color": "#000000", "shadow_offset_x": 0, "shadow_offset_y": 2, "shadow_blur": 0,
+        })
+        layout["static_text"].update({
+            "visible": True, "x": 0.30, "y": 0.235, "width": 0.40, "height": 0.05,
+            "font_size": 13, "color": static_color, "bg_color": "transparent", "bg_radius": 0,
+            "stroke_color": "transparent", "stroke_width": 0,
+            "shadow_color": "#000000", "shadow_offset_x": 0, "shadow_offset_y": 1, "shadow_blur": 0,
+        })
+        layout["countdown"].update({
+            "visible": True, "x": 0.30, "y": 0.56, "width": 0.40, "height": 0.26,
+            "font_size": 36, "follow_theme": True, "bg_color": "transparent", "bg_radius": 0,
+            "shadow_color": "#000000", "shadow_offset_x": 0, "shadow_offset_y": 0, "shadow_blur": 0,
+        })
+        layout["weather"]["visible"] = False
+        layout["pomodoro"]["visible"] = False
+        layout["poem"]["visible"] = False
+        return layout
+
+    def _build_contour_fullscreen_layout(self):
+        layout = self._build_default_fullscreen_layout()
+        theme = getattr(self.master, "theme", None)
+        dark = bool(getattr(theme, "is_dark", is_system_dark()))
+        if dark:
+            name_color = "#F0DCA8"
+            static_color = "#C9B384"
+        else:
+            name_color = "#3A2E1E"
+            static_color = "#6E5C40"
+        layout["name"].update({
+            "visible": True, "x": 0.5, "y": 0.10, "width": 0.40, "height": 0.07,
+            "font_size": 20, "color": name_color, "bg_color": "transparent", "bg_radius": 0,
+            "stroke_color": "transparent", "stroke_width": 0,
+            "shadow_color": "#000000", "shadow_offset_x": 0, "shadow_offset_y": 2, "shadow_blur": 0,
+        })
+        layout["static_text"].update({
+            "visible": True, "x": 0.5, "y": 0.155, "width": 0.40, "height": 0.05,
+            "font_size": 12, "color": static_color, "bg_color": "transparent", "bg_radius": 0,
+            "stroke_color": "transparent", "stroke_width": 0,
+            "shadow_color": "#000000", "shadow_offset_x": 0, "shadow_offset_y": 1, "shadow_blur": 0,
+        })
+        layout["countdown"].update({
+            "visible": True, "x": 0.5, "y": 0.70, "width": 0.44, "height": 0.22,
+            "font_size": 36, "follow_theme": True, "bg_color": "transparent", "bg_radius": 0,
+            "shadow_color": "#000000", "shadow_offset_x": 0, "shadow_offset_y": 0, "shadow_blur": 0,
+        })
+        layout["weather"]["visible"] = False
+        layout["pomodoro"]["visible"] = False
+        layout["poem"]["visible"] = False
         return layout
 
     def _create_countdown_renderer(self):
@@ -29581,6 +30999,9 @@ class CountdownWindow(QWidget):
                         log_message(f"创建倒计时渲染器 {renderer_id} 失败: {e}", "ERROR")
         return RollingNumberLabel(parent=self)
 
+    def _current_fullscreen_bg_key(self):
+        return getattr(self, "temp_fullscreen_bg", None) or getattr(self.project, "dynamic_bg_type", "default")
+
     def _create_fullscreen_countdown_renderer(self):
         renderer_id = getattr(self.project, "fullscreen_countdown_id", "builtin.flipclock") or "builtin.flipclock"
         if renderer_id != "builtin.flipclock":
@@ -29599,6 +31020,12 @@ class CountdownWindow(QWidget):
                         log_message(f"创建全屏倒计时渲染器 {renderer_id} 失败: {e}", "ERROR")
             else:
                 log_message(tr("plugin_renderer_fallback_missing").format(renderer_id), "WARNING")
+        if self.is_fullscreen:
+            bg_key = self._current_fullscreen_bg_key()
+            if bg_key == "clockwork":
+                return ClockworkCountdownWidget(self)
+            if bg_key == "contour":
+                return ContourCountdownWidget(self)
         return FullscreenCountdownWidget(self)
 
     def _refresh_fullscreen_renderer(self):
@@ -29622,8 +31049,11 @@ class CountdownWindow(QWidget):
                 pass
         if was_visible:
             try:
-                self.apply_fullscreen_layout()
-                self._update_fullscreen_flip_clock()
+                if getattr(self, "is_fullscreen", False):
+                    self._apply_fullscreen_layout()
+                    self._update_fullscreen_flip_clock()
+                else:
+                    self._switch_to_normal_layout()
             except Exception:
                 pass
 
@@ -29711,7 +31141,7 @@ class CountdownWindow(QWidget):
         widgets = []
         for attr in ("project_label", "static_label", "countdown_label", "poem_label",
                      "weather_label", "pomodoro_widget", "tip_hint_widget", "drag_hint_label",
-                     "fullscreen_flip_clock", "boarding_pass_widget", "bg_dynamic_widget"):
+                     "fullscreen_flip_clock", "bg_dynamic_widget"):
             widget = getattr(self, attr, None)
             if widget is not None:
                 widgets.append(widget)
@@ -29863,13 +31293,6 @@ class CountdownWindow(QWidget):
         self.fullscreen_flip_clock.setEnableFlip(
             getattr(getattr(self, 'master', None), 'enable_flip_animation', True))
         self.fullscreen_flip_clock.hide()
-
-        self.boarding_pass_widget = BoardingPassWidget(self)
-        self.boarding_pass_widget.hide()
-
-        self._boarding_poem_timer = QTimer(self)
-        self._boarding_poem_timer.setInterval(10000)
-        self._boarding_poem_timer.timeout.connect(self._update_boarding_poem)
 
         self.custom_widgets = {}
         self._custom_widgets = self.custom_widgets
@@ -30415,6 +31838,9 @@ class CountdownWindow(QWidget):
         if self.is_fullscreen:
             if self.bg_dynamic_widget and hasattr(self.bg_dynamic_widget, 'trigger_click'):
                 self.bg_dynamic_widget.trigger_click(event.pos().x(), event.pos().y())
+            if event.button() == Qt.MouseButton.LeftButton and self.bg_dynamic_widget and hasattr(self.bg_dynamic_widget, 'orbit_press'):
+                self.bg_dynamic_widget.orbit_press(event.pos().x(), event.pos().y())
+                self.setCursor(Qt.CursorShape.ClosedHandCursor)
             return
         if event.button() == Qt.MouseButton.LeftButton:
             if getattr(self.project, 'window_locked', False):
@@ -30432,6 +31858,8 @@ class CountdownWindow(QWidget):
         if self.bg_dynamic_widget and hasattr(self.bg_dynamic_widget, 'set_mouse_pos'):
             self.bg_dynamic_widget.set_mouse_pos(pos.x(), pos.y())
         if self.is_fullscreen:
+            if self.bg_dynamic_widget and hasattr(self.bg_dynamic_widget, 'orbit_drag'):
+                self.bg_dynamic_widget.orbit_drag(pos.x(), pos.y())
             return
         if getattr(self.project, 'window_locked', False):
             self.setCursor(Qt.CursorShape.ArrowCursor)
@@ -30474,6 +31902,9 @@ class CountdownWindow(QWidget):
 
     def mouseReleaseEvent(self, event):
         if self.is_fullscreen:
+            if self.bg_dynamic_widget and hasattr(self.bg_dynamic_widget, 'orbit_release'):
+                self.bg_dynamic_widget.orbit_release()
+                self.setCursor(Qt.CursorShape.ArrowCursor)
             return
         if event.button() == Qt.MouseButton.LeftButton:
             if self.resize_data["resizing"]:
@@ -30485,6 +31916,15 @@ class CountdownWindow(QWidget):
                 self.save_config_later()
             elif self.drag_data["dragging"]:
                 self._end_drag()
+
+    def wheelEvent(self, event):
+        if self.is_fullscreen and self.bg_dynamic_widget and hasattr(self.bg_dynamic_widget, 'orbit_zoom'):
+            delta = event.angleDelta().y()
+            if delta:
+                self.bg_dynamic_widget.orbit_zoom(delta)
+                event.accept()
+                return
+        super().wheelEvent(event)
 
     def leaveEvent(self, event):
         self.drag_data["dragging"] = False
@@ -30507,27 +31947,6 @@ class CountdownWindow(QWidget):
             return
         if event.button() == Qt.MouseButton.LeftButton:
             self.master.open_settings()
-
-    def _fallback_to_cpu_dynamic_bg(self, bg_type):
-        old_widget = self.bg_dynamic_widget
-        self.bg_dynamic_widget = None
-        radius = 0 if self.is_fullscreen else self.project.window_round_radius
-        if bg_type == "aurora":
-            self.bg_dynamic_widget = AuroraBackgroundWidget(self, radius=radius)
-        elif bg_type == "sky":
-            self.bg_dynamic_widget = SkyBackgroundWidget(self, radius=radius)
-        else:
-            return
-        self.bg_dynamic_widget.set_fps(self._get_bg_fps(bg_type))
-        self.bg_dynamic_widget.set_quality(self._get_bg_quality(bg_type))
-        self.bg_dynamic_widget.setGeometry(self.rect())
-        self.bg_dynamic_widget.lower()
-        self.bg_dynamic_widget.show()
-        if old_widget and old_widget is not self.bg_dynamic_widget:
-            self._retire_dynamic_bg_widget(old_widget)
-        if self.is_fullscreen and self.fullscreen_panel:
-            self.fullscreen_panel.raise_()
-        log_message(f"GPU 着色器初始化失败，已回退到 CPU 版 ({bg_type})", "ERROR")
 
     def _get_bg_settings(self, bg_type):
         proj = self.project
@@ -30692,13 +32111,15 @@ class CountdownWindow(QWidget):
             bg_type = getattr(self, 'temp_fullscreen_bg', self.project.dynamic_bg_type)
         elif self.project.background_type == "dynamic":
             bg_type = self.project.dynamic_bg_type
-            if bg_type not in ("stars", "particles") and bg_type not in self.master.dynamic_bg_classes:
-                bg_type = "stars"
-        log_message(f"setup_dynamic_bg: 目标类型={bg_type}, fullscreen={self.is_fullscreen}, gpu_enabled={getattr(getattr(self, 'master', None), 'enable_gpu_acceleration', False)}, HAS_OPENGL={HAS_OPENGL}, fps={self._get_bg_fps(bg_type)}, quality={self._get_bg_quality(bg_type)}", "INFO")
+        if bg_type not in ("none", "slideshow"):
+            plugin_ok = bg_type in self.master.dynamic_bg_classes or (
+                self.is_fullscreen and bg_type in (getattr(self.master, 'fullscreen_skin_registry', None) or {}))
+            if not plugin_ok and bg_type not in ("tide", "ink", "prism", "clockwork", "contour"):
+                bg_type = "tide"
+        log_message(f"setup_dynamic_bg: 目标类型={bg_type}, fullscreen={self.is_fullscreen}, fps={self._get_bg_fps(bg_type)}, quality={self._get_bg_quality(bg_type)}", "INFO")
         if bg_type != "none":
             radius = 0 if self.is_fullscreen else self.project.window_round_radius
-            gpu_enabled = getattr(getattr(self, 'master', None), 'enable_gpu_acceleration', False)
-            debug_print(f"setup_dynamic_bg: type={bg_type}, fullscreen={self.is_fullscreen}, gpu_enabled={gpu_enabled}, HAS_OPENGL={HAS_OPENGL}, fps={self._get_bg_fps(bg_type)}, quality={self._get_bg_quality(bg_type)}")
+            debug_print(f"setup_dynamic_bg: type={bg_type}, fullscreen={self.is_fullscreen}, fps={self._get_bg_fps(bg_type)}, quality={self._get_bg_quality(bg_type)}")
             if bg_type == "slideshow":
                 mgr = getattr(self.master, 'wallpaper_manager', None)
                 self.bg_dynamic_widget = SlideshowWallpaperWidget(self, manager=mgr, radius=radius)
@@ -30749,58 +32170,28 @@ class CountdownWindow(QWidget):
                     self.bg_dynamic_widget = TideBackgroundWidget(self, radius=radius, info_mode=self.is_fullscreen)
                     self._push_tide_info(initial=True)
                     debug_print("setup_dynamic_bg: 使用 TideBackgroundWidget (QPainter)")
-                elif bg_type == "aurora":
-                    if not gpu_enabled and HAS_OPENGL:
-                        try:
-                            self.master.enable_gpu_acceleration = True
-                            gpu_enabled = True
-                            log_message("极光背景需要 GPU 渲染，已自动启用 GPU 加速", "WARNING")
-                        except Exception:
-                            gpu_enabled = False
-                    shader_ok = False
-                    if gpu_enabled and HAS_OPENGL:
-                        try:
-                            self._ensure_gl_compositing_keeper()
-                            self.bg_dynamic_widget = AuroraShaderWidget(self, radius=radius)
-                            shader_ok = True
-                            debug_print("setup_dynamic_bg: 使用 AuroraShaderWidget (GPU)")
-                        except Exception as e:
-                            debug_print(f"AuroraShaderWidget 创建失败: {e}")
-                            self.bg_dynamic_widget = None
-                    if not shader_ok or self.bg_dynamic_widget is None:
-                        self.bg_dynamic_widget = StaticGradientBackgroundWidget(
-                            self, radius=radius, bg_type="aurora",
-                            message=tr("cd_gpu_aurora_unavailable"))
-                elif bg_type == "sky":
-                    if not gpu_enabled and HAS_OPENGL:
-                        try:
-                            self.master.enable_gpu_acceleration = True
-                            gpu_enabled = True
-                            log_message("天空背景需要 GPU 渲染，已自动启用 GPU 加速", "WARNING")
-                        except Exception:
-                            gpu_enabled = False
-                    shader_ok = False
-                    if gpu_enabled and HAS_OPENGL:
-                        try:
-                            self._ensure_gl_compositing_keeper()
-                            self.bg_dynamic_widget = SkyShaderWidget(self, radius=radius)
-                            shader_ok = True
-                            debug_print("setup_dynamic_bg: 使用 SkyShaderWidget (GPU)")
-                        except Exception as e:
-                            debug_print(f"SkyShaderWidget 创建失败: {e}")
-                            self.bg_dynamic_widget = None
-                    if not shader_ok or self.bg_dynamic_widget is None:
-                        self.bg_dynamic_widget = StaticGradientBackgroundWidget(
-                            self, radius=radius, bg_type="sky",
-                            message=tr("cd_gpu_sky_unavailable"))
                 else:
-                    self.bg_dynamic_widget = DynamicWallpaperWidget(self, wallpaper_type=bg_type, radius=radius)
-                if not self.is_fullscreen:
-                    self.bg_dynamic_widget.set_fps(min(self._get_bg_fps(bg_type), 30))
-                    self.bg_dynamic_widget.set_quality("medium" if self._get_bg_quality(bg_type) == "high" else self._get_bg_quality(bg_type))
-                else:
-                    self.bg_dynamic_widget.set_fps(self._get_bg_fps(bg_type))
-                    self.bg_dynamic_widget.set_quality(self._get_bg_quality(bg_type))
+                    bg_cls = {
+                        "ink": InkFlowBackgroundWidget,
+                        "prism": PrismGlassBackgroundWidget,
+                        "clockwork": ClockworkBackgroundWidget,
+                        "contour": ContourBackgroundWidget,
+                    }.get(bg_type)
+                    if bg_cls is not None:
+                        if bg_cls is ClockworkBackgroundWidget:
+                            self.bg_dynamic_widget = bg_cls(self, radius=radius, info_mode=self.is_fullscreen)
+                        else:
+                            self.bg_dynamic_widget = bg_cls(self, radius=radius)
+                    else:
+                        self.bg_dynamic_widget = TideBackgroundWidget(self, radius=radius, info_mode=self.is_fullscreen)
+                        self._push_tide_info(initial=True)
+                if self.bg_dynamic_widget is not None:
+                    if not self.is_fullscreen:
+                        self.bg_dynamic_widget.set_fps(min(self._get_bg_fps(bg_type), 30))
+                        self.bg_dynamic_widget.set_quality("medium" if self._get_bg_quality(bg_type) == "high" else self._get_bg_quality(bg_type))
+                    else:
+                        self.bg_dynamic_widget.set_fps(self._get_bg_fps(bg_type))
+                        self.bg_dynamic_widget.set_quality(self._get_bg_quality(bg_type))
             if self.bg_dynamic_widget:
                 self.bg_dynamic_widget._bg_id = bg_type
                 if self.is_fullscreen and hasattr(self.bg_dynamic_widget, 'detach_remote'):
@@ -30816,6 +32207,14 @@ class CountdownWindow(QWidget):
         if old_widget and old_widget is not self.bg_dynamic_widget:
             self._retire_dynamic_bg_widget(old_widget)
         self._apply_bg_opacity()
+        try:
+            want_special = (self.is_fullscreen and bg_type in ("clockwork", "contour")
+                            and (getattr(self.project, "fullscreen_countdown_id", "builtin.flipclock") or "builtin.flipclock") == "builtin.flipclock")
+            cur = getattr(self, "fullscreen_flip_clock", None)
+            if isinstance(cur, (ClockworkCountdownWidget, ContourCountdownWidget)) != want_special:
+                self._refresh_fullscreen_renderer()
+        except Exception as e:
+            log_message(f"同步全屏倒计时样式失败: {e}", "WARNING")
 
     def paintEvent(self, event):
         if self.pipeline_takeover_active():
@@ -31336,7 +32735,6 @@ class CountdownWindow(QWidget):
         snapshot = self._snapshot
         self._set_static_text(snapshot.static_text)
         self.project_label.setText(self.project.name)
-        self._update_boarding_pass()
 
     def _set_static_text(self, text):
         if self.static_label.text() == text:
@@ -31423,7 +32821,6 @@ class CountdownWindow(QWidget):
                 self.countdown_label._expired_alert = False
                 self.countdown_label.showExpired(tr("expired_short"))
                 self._set_static_text(snapshot.static_text)
-                self._update_boarding_pass()
                 if recurring and old_text and not was_expired:
                     self._start_recurring_swap(old_text, old_unit,
                                                tr("expired_short"), "", ended=True)
@@ -31445,7 +32842,6 @@ class CountdownWindow(QWidget):
                 self.countdown_label._expired_alert = False
                 self.countdown_label.set_state(snapshot)
                 self._set_static_text(snapshot.static_text)
-                self._update_boarding_pass()
                 if use_transition:
                     self._pending_expire_target_key = target_key
                     self._start_expire_text_transition(old_text, old_unit)
@@ -31480,25 +32876,10 @@ class CountdownWindow(QWidget):
                 self._push_fullscreen_skin_countdown(snapshot)
             elif self.is_fullscreen and self.fullscreen_flip_clock and self.fullscreen_flip_clock.isVisible():
                 self.fullscreen_flip_clock.setTime(snapshot.total_seconds)
-            self._update_boarding_pass()
             self._push_tide_info()
             self._notify_pipeline_tick(snapshot)
         except Exception as e:
             log_message(f"update_ticking_countdown 错误: {e}", "ERROR")
-
-    def _update_boarding_pass(self):
-        if not getattr(self, 'boarding_pass_widget', None):
-            return
-        if not self.boarding_pass_widget.isVisible():
-            return
-        self.boarding_pass_widget.setContent(
-            self.project.name, "",
-            getattr(self, '_last_total_seconds', 0),
-            getattr(self, 'expired', False), self.project.expired_text)
-
-    def _update_boarding_poem(self):
-        poem = self.master.get_random_poem_or_tip()
-        self.boarding_pass_widget.setPoem(poem if poem else tr("boarding_fallback_poem"))
 
     def _start_expire_text_transition(self, old_text, old_unit):
         label = getattr(self, "countdown_label", None)
@@ -31813,12 +33194,11 @@ class CountdownWindow(QWidget):
             "weather": getattr(self, "weather_label", None),
             "pomodoro": getattr(self, "pomodoro_widget", None),
             "poem": getattr(self, "poem_label", None),
-            "boarding_pass": getattr(self, "boarding_pass_widget", None),
         }
 
     def _fs_edit_layout_key(self):
         key = getattr(self, 'temp_fullscreen_bg', 'default')
-        return key if key in ("aurora", "sky", "tide") else "default"
+        return key if key in ("tide", "ink", "prism", "clockwork", "contour") else "default"
 
     def _place_fs_element(self, elem_id):
         cfg = self._fs_edit_layout.get(elem_id)
@@ -31870,6 +33250,9 @@ class CountdownWindow(QWidget):
                 toolbar = getattr(self, "_fs_edit_toolbar", None)
                 if toolbar is not None and toolbar.isVisible():
                     toolbar.raise_()
+                panel = getattr(self, "fullscreen_panel", None)
+                if panel is not None and panel.isVisible():
+                    panel.raise_()
 
     def enter_fullscreen_edit(self):
         if not self.is_fullscreen:
@@ -31935,10 +33318,12 @@ class CountdownWindow(QWidget):
 
     def reset_fullscreen_edit(self):
         import copy as _copy
-        if self._fs_edit_key == "sky":
-            base = self._build_sky_fullscreen_layout()
-        elif self._fs_edit_key == "tide":
+        if self._fs_edit_key == "tide":
             base = self._build_tide_fullscreen_layout()
+        elif self._fs_edit_key == "clockwork":
+            base = self._build_clockwork_fullscreen_layout()
+        elif self._fs_edit_key == "contour":
+            base = self._build_contour_fullscreen_layout()
         else:
             base = self._build_default_fullscreen_layout()
         self._fs_edit_layout = _copy.deepcopy(base)
@@ -31968,7 +33353,7 @@ class CountdownWindow(QWidget):
     def toggle_fullscreen(self):
         if not self.is_fullscreen:
             if not getattr(self, 'temp_fullscreen_bg', None):
-                self.temp_fullscreen_bg = "stars"
+                self.temp_fullscreen_bg = "tide"
             log_message(f"toggle_fullscreen: 进入全屏, bg_type={self.temp_fullscreen_bg}", "INFO")
             self.old_geometry = self.geometry()
             self.old_flags = self.windowFlags()
@@ -32023,7 +33408,7 @@ class CountdownWindow(QWidget):
             self.fullscreen_panel.adjustSize()
             panel_width = self.fullscreen_panel.width()
             panel_height = self.fullscreen_panel.height()
-            self.fullscreen_panel.move(self.mapToGlobal(QPoint(self.width() - panel_width - 30, self.height() - panel_height - 30)))
+            self.fullscreen_panel.move(self.width() - panel_width - 30, self.height() - panel_height - 30)
             self.fullscreen_panel.raise_()
             self.fullscreen_panel.setFocus()
             self.raise_()
@@ -32034,6 +33419,15 @@ class CountdownWindow(QWidget):
             log_message(f"toggle_fullscreen: 全屏完成, window_geo={self.width()}x{self.height()}", "INFO")
         else:
             log_message("toggle_fullscreen: 退出全屏", "INFO")
+            if getattr(self, "_fs_editing", False):
+                try:
+                    self.exit_fullscreen_edit(save=True)
+                except Exception as e:
+                    log_message(f"退出全屏时退出编辑模式失败: {e}", "ERROR")
+            if getattr(self, "_fs_edit_overlay", None) is not None:
+                self._fs_edit_overlay.hide()
+            if getattr(self, "_fs_edit_toolbar", None) is not None:
+                self._fs_edit_toolbar.hide()
             self.is_fullscreen = False
             if hasattr(self, 'temp_fullscreen_bg'):
                 delattr(self, 'temp_fullscreen_bg')
@@ -33331,7 +34725,7 @@ class PreviewCanvas(QWidget):
             if _bg_a < 0.999:
                 painter.setOpacity(painter.opacity() * _bg_a)
             paint_dynamic_preview_frame(painter, QRectF(canvas_rect),
-                                        getattr(self.project, "dynamic_bg_type", "stars"))
+                                        getattr(self.project, "dynamic_bg_type", "tide"))
             painter.restore()
         elif bg_type == "transparent":
             painter.fillRect(canvas_rect, QColor(20, 20, 30))
@@ -33885,11 +35279,12 @@ class FullscreenLayoutEditor(QDialog):
         bg_lay.addWidget(QLabel(tr("fs_layout_bg")))
         self.combo_bg_type = QComboBox()
         self.combo_bg_type.addItem(tr("default"), "default")
-        self.combo_bg_type.addItem(tr("fs_bg_short_aurora"), "aurora")
-        self.combo_bg_type.addItem(tr("fs_bg_short_sky"), "sky")
-        self.combo_bg_type.addItem(tr("bg_name_tide"), "tide")
-        skins = getattr(getattr(self, 'window', None), 'master', None)
-        skins = getattr(skins, 'fullscreen_skin_registry', None) or {}
+        master = getattr(getattr(self, 'window', None), 'master', None)
+        registry = getattr(master, 'dynamic_bg_registry', None) or {}
+        for key, name_key in registry.items():
+            if key in ("tide", "ink", "prism", "clockwork", "contour"):
+                self.combo_bg_type.addItem(tr(name_key), key)
+        skins = getattr(master, 'fullscreen_skin_registry', None) or {}
         for key, entry in skins.items():
             label = entry.get("name", key)
             if entry.get("gpu"):
@@ -34139,12 +35534,14 @@ class FullscreenLayoutEditor(QDialog):
             self.window._init_default_fullscreen_layout()
             if self.current_bg_type == "default":
                 self.project.fullscreen_layouts["default"] = self.window._build_default_fullscreen_layout()
-            elif self.current_bg_type == "aurora":
-                self.project.fullscreen_layouts["aurora"] = self.window._build_default_fullscreen_layout()
-            elif self.current_bg_type == "sky":
-                self.project.fullscreen_layouts["sky"] = self.window._build_sky_fullscreen_layout()
             elif self.current_bg_type == "tide":
                 self.project.fullscreen_layouts["tide"] = self.window._build_tide_fullscreen_layout()
+            elif self.current_bg_type == "clockwork":
+                self.project.fullscreen_layouts["clockwork"] = self.window._build_clockwork_fullscreen_layout()
+            elif self.current_bg_type == "contour":
+                self.project.fullscreen_layouts["contour"] = self.window._build_contour_fullscreen_layout()
+            else:
+                self.project.fullscreen_layouts[self.current_bg_type] = self.window._build_default_fullscreen_layout()
             self.canvas.update()
             if self.element_list.currentItem():
                 self._on_element_selected(self.element_list.currentItem(), None)
@@ -34155,9 +35552,7 @@ class FullscreenLayoutEditor(QDialog):
         all_items = [("name", tr("project_name_elem")), ("static_text", tr("static_text_elem")),
                      ("countdown", tr("fs_elem_flip_countdown")), ("weather", tr("fs_tb_weather")),
                      ("pomodoro", tr("pomodoro_elem")), ("poem", tr("fs_tb_poem"))]
-        restricted = self.current_bg_type in ("sky", "aurora")
-        if restricted:
-            all_items = [it for it in all_items if it[0] in ("name", "static_text", "countdown")]
+        restricted = False
         for eid, elabel in all_items:
             item = QListWidgetItem(elabel)
             item.setData(Qt.ItemDataRole.UserRole, eid)
@@ -35812,7 +37207,7 @@ class AppearanceEditor(QDialog):
             "gradient_end": project.gradient_end,
             "background_image": getattr(project, "background_image", ""),
             "font_color": project.font_color,
-            "dynamic_bg_type": getattr(project, "dynamic_bg_type", "stars"),
+            "dynamic_bg_type": getattr(project, "dynamic_bg_type", "tide"),
             "dynamic_quality": getattr(project, "dynamic_quality", "high"),
             "dynamic_fps": getattr(project, "dynamic_fps", 30),
             "window_round_radius": project.window_round_radius,
@@ -37084,15 +38479,13 @@ class AppearanceEditor(QDialog):
         if self.window and hasattr(self.window, 'master'):
             classes = getattr(self.window.master, 'dynamic_bg_classes', {}) or {}
             for key, name in self.window.master.dynamic_bg_registry.items():
-                if key in ("stars", "particles") or key in classes:
+                if key in ("tide", "ink", "prism", "clockwork", "contour") or key in classes:
                     if not self.window.master._plugin_widget_enabled(key):
                         continue
                     self.win_combo_dyn.addItem(tr(name), key)
         idx = self.win_combo_dyn.findData(self.project.dynamic_bg_type)
-        if idx < 0 and self.project.dynamic_bg_type in ("aurora", "sky", "tide"):
-            idx = self.win_combo_dyn.findData("stars")
         if idx < 0:
-            idx = self.win_combo_dyn.findData("stars")
+            idx = self.win_combo_dyn.findData("tide")
         if idx >= 0: self.win_combo_dyn.setCurrentIndex(idx)
         self.win_combo_dyn.setToolTip(tr("appearance_dyn_tip"))
         self.win_combo_dyn_quality = QComboBox()
@@ -37440,7 +38833,7 @@ class AppearanceEditor(QDialog):
             _bg_idx = self.win_combo_bg.findData(self.project.background_type)
             self.win_combo_bg.setCurrentIndex(_bg_idx if _bg_idx >= 0 else 0)
             self.win_combo_image.setCurrentText(getattr(self.project, "background_image", "") or "")
-            dyn_idx = self.win_combo_dyn.findData(getattr(self.project, "dynamic_bg_type", "stars"))
+            dyn_idx = self.win_combo_dyn.findData(getattr(self.project, "dynamic_bg_type", "tide"))
             if dyn_idx >= 0:
                 self.win_combo_dyn.setCurrentIndex(dyn_idx)
             self.win_combo_dyn_quality.setCurrentIndex(
@@ -39490,6 +40883,7 @@ class ProjectEditorDialog(QDialog):
         super().__init__(parent)
         self.app = app
         self.project = project
+        project.ensure_custom_sounds()
         self._calendar_dialog = None
         self._guide_calendar_picked = False
         self.setStyleSheet(get_theme_qss(self.app.theme))
@@ -39663,19 +41057,31 @@ class ProjectEditorDialog(QDialog):
         sound_row.addWidget(self.btn_browse_sound)
         sound_row.addWidget(self.btn_edit_sound)
 
-        cur_mode = getattr(self.project, 'end_sound_mode', 'windchime')
-        _mode_names = {"windchime": tr("sound_mode_windchime"), "piano": tr("sound_mode_piano"),
-                       "double_ding": tr("sound_mode_double_ding"), "urgent_beep": tr("sound_mode_urgent_beep"),
-                       "long_buzz": tr("sound_mode_long_buzz"), "alarm_rise": tr("sound_mode_alarm_rise"),
-                       "ocean_wave": tr("sound_mode_ocean_wave"), "synth_arp": tr("sound_mode_synth_arp"),
-                       "custom": tr("custom")}
-        _init_label_text = _mode_names.get(cur_mode, tr("sound_mode_windchime"))
-        if cur_mode == "custom" and getattr(self.project, 'custom_sound_path', ''):
-            _init_label_text = self._custom_sound_summary()
-            if hasattr(self, "btn_edit_sound"):
-                self.btn_edit_sound.setVisible(True)
-        self._custom_sound_label = QLabel(_init_label_text)
+        self.custom_sound_bar = QWidget()
+        custom_bar_layout = QHBoxLayout(self.custom_sound_bar)
+        custom_bar_layout.setContentsMargins(0, 0, 0, 0)
+        custom_bar_layout.setSpacing(6)
+        self.combo_custom_sound = QComboBox()
+        self.combo_custom_sound.setMinimumHeight(30)
+        self.combo_custom_sound.currentIndexChanged.connect(self._on_custom_sound_selected)
+        custom_bar_layout.addWidget(self.combo_custom_sound, 1)
+        self.btn_preview_custom = QPushButton(tr("sound_preview"))
+        self.btn_preview_custom.setIcon(app_icon('fa5s.play', color=tc['text_color']))
+        self.btn_preview_custom.setMinimumHeight(30)
+        self.btn_preview_custom.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_preview_custom.clicked.connect(self._preview_selected_custom_sound)
+        custom_bar_layout.addWidget(self.btn_preview_custom)
+        self.btn_remove_custom = QPushButton(tr("sound_remove_custom"))
+        self.btn_remove_custom.setIcon(app_icon('fa5s.trash-alt', color=tc['text_color']))
+        self.btn_remove_custom.setMinimumHeight(30)
+        self.btn_remove_custom.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_remove_custom.setToolTip(tr("sound_remove_custom_tip"))
+        self.btn_remove_custom.clicked.connect(self._remove_custom_sound)
+        custom_bar_layout.addWidget(self.btn_remove_custom)
+
+        self._custom_sound_label = QLabel("")
         self._custom_sound_label.setStyleSheet(f"color: {tc['secondary_text']}; font-size: 11px;")
+        self._custom_sound_label.setWordWrap(True)
 
         sound_box = QWidget()
         self.sound_box = sound_box
@@ -39684,8 +41090,10 @@ class ProjectEditorDialog(QDialog):
         sound_box_layout.setSpacing(6)
         sound_box_layout.addWidget(self.chk_end_sound)
         sound_box_layout.addLayout(sound_row)
+        sound_box_layout.addWidget(self.custom_sound_bar)
         sound_box_layout.addWidget(self._custom_sound_label)
-        self._custom_sound_label.setVisible(cur_mode == "custom")
+        self._refresh_custom_sounds_ui()
+        self._update_custom_sound_controls()
         form.addRow(sound_box)
 
         type_layout = QHBoxLayout()
@@ -40088,29 +41496,130 @@ class ProjectEditorDialog(QDialog):
             self._calendar_dialog = None
 
     def _on_end_sound_mode_changed(self, index):
+        self._update_custom_sound_button(index == 8)
+        self._update_custom_sound_controls()
+
+    def _update_custom_sound_button(self, is_custom):
         _tc = get_theme_colors(self.app.theme)
-        if index == 8:
-            self.btn_browse_sound.setText(tr("sound_browse"))
-            self.btn_browse_sound.setIcon(app_icon('fa5s.folder-open', color=_tc['text_color']))
+        if is_custom:
+            self.btn_browse_sound.setText(tr("sound_add_custom"))
+            self.btn_browse_sound.setIcon(app_icon('fa5s.plus', color=_tc['text_color']))
         else:
             self.btn_browse_sound.setText(tr("sound_preview"))
             self.btn_browse_sound.setIcon(app_icon('fa5s.play', color=_tc['text_color']))
-        _mode_names = {0: tr("sound_mode_windchime"), 1: tr("sound_mode_piano"), 2: tr("sound_mode_double_ding"),
-                       3: tr("sound_mode_urgent_beep"), 4: tr("sound_mode_long_buzz"),
-                       5: tr("sound_mode_alarm_rise"), 6: tr("sound_mode_ocean_wave"),
-                       7: tr("sound_mode_synth_arp"), 8: tr("custom")}
-        txt = _mode_names.get(index, tr("sound_mode_windchime"))
-        if index == 8:
-            cust = getattr(self.project, 'custom_sound_path', '')
-            if cust:
-                txt = f"{cust}"
-        if index == 8 and getattr(self.project, 'custom_sound_path', ''):
-            txt = self._custom_sound_summary()
-        self._custom_sound_label.setText(txt)
-        self._custom_sound_label.setVisible(index == 8)
+
+    def _update_custom_sound_controls(self, entries=None):
+        entries = project_custom_sounds(self.project) if entries is None else entries
+        if hasattr(self, "combo_end_sound_mode"):
+            is_custom = self.combo_end_sound_mode.currentIndex() == 8
+        else:
+            is_custom = getattr(self.project, "end_sound_mode", "") == "custom"
+        has_any = bool(entries)
+        if hasattr(self, "custom_sound_bar"):
+            self.custom_sound_bar.setVisible(is_custom)
+        if hasattr(self, "combo_custom_sound"):
+            self.combo_custom_sound.setEnabled(is_custom and has_any)
+        if hasattr(self, "btn_preview_custom"):
+            self.btn_preview_custom.setEnabled(is_custom and has_any)
+        if hasattr(self, "btn_remove_custom"):
+            self.btn_remove_custom.setEnabled(is_custom and has_any)
         if hasattr(self, "btn_edit_sound"):
-            self.btn_edit_sound.setVisible(
-                index == 8 and bool(getattr(self.project, 'custom_sound_path', '')))
+            self.btn_edit_sound.setVisible(is_custom and has_any)
+        if hasattr(self, "_custom_sound_label"):
+            self._custom_sound_label.setVisible(is_custom)
+            if is_custom:
+                self._custom_sound_label.setText(
+                    self._custom_sound_summary() if has_any else tr("sound_custom_empty_tip"))
+            else:
+                self._custom_sound_label.setText("")
+
+    def _refresh_custom_sounds_ui(self, select_index=None):
+        if not hasattr(self, "combo_custom_sound"):
+            return
+        entries = project_custom_sounds(self.project)
+        if select_index is not None and entries:
+            try:
+                self.project.custom_sound_index = max(0, min(int(select_index), len(entries) - 1))
+            except (TypeError, ValueError):
+                pass
+        self.project.ensure_custom_sounds()
+        self.combo_custom_sound.blockSignals(True)
+        self.combo_custom_sound.clear()
+        for idx, item in enumerate(entries):
+            name = os.path.basename(str(item.get("path", "") or "")) or str(item.get("path", "") or "")
+            self.combo_custom_sound.addItem(f"{idx + 1}. {name}", idx)
+        if entries:
+            self.combo_custom_sound.setCurrentIndex(
+                max(0, min(self.project.custom_sound_index, len(entries) - 1)))
+        self.combo_custom_sound.blockSignals(False)
+        self._update_custom_sound_controls(entries)
+
+    def _on_custom_sound_selected(self, index):
+        entries = project_custom_sounds(self.project)
+        if index < 0 or index >= len(entries):
+            return
+        self.project.custom_sound_index = index
+        self.project.ensure_custom_sounds()
+        if hasattr(self, "_custom_sound_label"):
+            self._custom_sound_label.setText(self._custom_sound_summary())
+        if hasattr(self, "btn_edit_sound"):
+            self.btn_edit_sound.setVisible(self.combo_end_sound_mode.currentIndex() == 8)
+
+    def add_custom_sound_file(self, file_path):
+        if not file_path:
+            return False
+        sounds_dir = os.path.join(self.app.data_dir, "sounds")
+        os.makedirs(sounds_dir, exist_ok=True)
+        base = os.path.basename(file_path)
+        dest = os.path.join(sounds_dir, base)
+        src_abs = os.path.abspath(file_path)
+        dest_abs = os.path.abspath(dest)
+        if src_abs != dest_abs:
+            if os.path.exists(dest_abs):
+                stem, ext = os.path.splitext(base)
+                counter = 1
+                while os.path.exists(dest_abs):
+                    candidate = os.path.join(sounds_dir, f"{stem}_{counter}{ext}")
+                    dest_abs = os.path.abspath(candidate)
+                    counter += 1
+                dest = dest_abs
+            import shutil
+            shutil.copy2(file_path, dest)
+        rel = os.path.relpath(dest, self.app.data_dir)
+        self.project.custom_sounds.append({"path": rel, "start": 0, "end": 0, "volume": 1.0})
+        self.project.custom_sound_index = len(self.project.custom_sounds) - 1
+        self.project.ensure_custom_sounds()
+        self._refresh_custom_sounds_ui()
+        self._open_custom_sound_editor(rel, is_new=True)
+        return True
+
+    def _preview_selected_custom_sound(self):
+        resolved = resolve_project_custom_sound(self.project, self.app.data_dir)
+        if not resolved:
+            return
+        sound_path, start, end, volume = resolved
+        if not os.path.exists(sound_path):
+            QMessageBox.warning(self, tr("sound_editor_title"), tr("sound_editor_invalid"))
+            return
+        play_sound_file(sound_path, start, end, volume)
+
+    def _remove_custom_sound(self):
+        entries = project_custom_sounds(self.project)
+        if not entries:
+            return
+        idx = max(0, min(int(self.project.custom_sound_index or 0), len(entries) - 1))
+        entries.pop(idx)
+        self.project.custom_sounds = entries
+        if entries:
+            self.project.custom_sound_index = min(idx, len(entries) - 1)
+        else:
+            self.project.custom_sound_index = 0
+            self.project.custom_sound_path = ""
+            self.project.custom_sound_start = 0
+            self.project.custom_sound_end = 0
+            self.project.custom_sound_volume = 1.0
+        self.project.ensure_custom_sounds()
+        self._refresh_custom_sounds_ui()
 
     def _play_or_browse_sound(self):
         idx = self.combo_end_sound_mode.currentIndex()
@@ -40123,19 +41632,8 @@ class ProjectEditorDialog(QDialog):
             )
             if not file_path:
                 return
-            sounds_dir = os.path.join(self.app.data_dir, "sounds")
-            os.makedirs(sounds_dir, exist_ok=True)
-            dest = os.path.join(sounds_dir, os.path.basename(file_path))
             try:
-                if os.path.abspath(file_path) != os.path.abspath(dest):
-                    import shutil
-                    shutil.copy2(file_path, dest)
-                rel = os.path.relpath(dest, self.app.data_dir)
-                self.project.custom_sound_path = rel
-                self.project.custom_sound_start = 0
-                self.project.custom_sound_end = 0
-                self.project.custom_sound_volume = 1.0
-                self._open_custom_sound_editor(rel, is_new=True)
+                self.add_custom_sound_file(file_path)
             except Exception as e:
                 QMessageBox.critical(self, tr("error_title"), tr("sound_copy_failed").format(error=e))
             return
@@ -40212,13 +41710,14 @@ class ProjectEditorDialog(QDialog):
             str(entry.get("plugin") or "")), "renderer", renderer_id, 260, 100, dark, _apply)
 
     def _custom_sound_summary(self):
-        rel = str(getattr(self.project, 'custom_sound_path', '') or '')
-        if not rel:
-            return tr("sound_editor_title")
-        start = max(0, int(getattr(self.project, 'custom_sound_start', 0) or 0))
-        end = max(0, int(getattr(self.project, 'custom_sound_end', 0) or 0))
+        item = active_project_custom_sound(self.project)
+        if not item:
+            return tr("sound_custom_empty_tip")
+        rel = str(item.get("path", "") or "")
+        start = max(0, int(item.get("start", 0) or 0))
+        end = max(0, int(item.get("end", 0) or 0))
         try:
-            volume_value = float(getattr(self.project, 'custom_sound_volume', 1.0))
+            volume_value = float(item.get("volume", 1.0) if item.get("volume") is not None else 1.0)
         except (TypeError, ValueError):
             volume_value = 1.0
         volume = int(round(max(0.0, min(1.0, volume_value)) * 100))
@@ -40233,31 +41732,47 @@ class ProjectEditorDialog(QDialog):
         return "%02d:%02d" % (total // 60, total % 60)
 
     def _edit_custom_sound(self):
-        rel = str(getattr(self.project, 'custom_sound_path', '') or '')
-        if rel:
-            self._open_custom_sound_editor(rel, is_new=False)
+        entries = project_custom_sounds(self.project)
+        if entries:
+            self._open_custom_sound_editor(None, is_new=False)
 
-    def _open_custom_sound_editor(self, rel, is_new=False):
+    def _open_custom_sound_editor(self, rel=None, is_new=False):
+        entries = project_custom_sounds(self.project)
+        idx = -1
+        if entries:
+            try:
+                idx = max(0, min(int(self.project.custom_sound_index or 0), len(entries) - 1))
+            except (TypeError, ValueError):
+                idx = 0
+            item = entries[idx]
+            rel = str(item.get("path", "") or rel or "")
+            start = max(0, int(item.get("start", 0) or 0))
+            end = max(0, int(item.get("end", 0) or 0))
+            try:
+                volume = max(0.0, min(1.0, float(item.get("volume", 1.0) if item.get("volume") is not None else 1.0)))
+            except (TypeError, ValueError):
+                volume = 1.0
+        else:
+            if not rel:
+                return
+            start = 0
+            end = 0
+            volume = 1.0
         path = rel if os.path.isabs(rel) else os.path.join(self.app.data_dir, rel)
         if not os.path.exists(path):
             QMessageBox.warning(self, tr("sound_editor_title"), tr("sound_editor_invalid"))
             return
         dialog = CustomSoundEditorDialog(
-            self.app, path,
-            getattr(self.project, 'custom_sound_start', 0),
-            getattr(self.project, 'custom_sound_end', 0),
-            getattr(self.project, 'custom_sound_volume', 1.0),
-            self, is_new=is_new)
+            self.app, path, start, end, volume, self, is_new=is_new)
         if dialog.exec() == QDialog.DialogCode.Accepted:
-            self.project.custom_sound_path = rel
-            self.project.custom_sound_start = dialog.start_ms
-            self.project.custom_sound_end = dialog.end_ms
-            self.project.custom_sound_volume = dialog.volume
-        self._custom_sound_label.setText(self._custom_sound_summary())
-        if hasattr(self, "btn_edit_sound"):
-            self.btn_edit_sound.setVisible(
-                self.combo_end_sound_mode.currentIndex() == 8
-                and bool(self.project.custom_sound_path))
+            current = project_custom_sounds(self.project)
+            if 0 <= idx < len(current):
+                current[idx]["start"] = dialog.start_ms
+                current[idx]["end"] = dialog.end_ms
+                current[idx]["volume"] = dialog.volume
+                self.project.custom_sounds = current
+                self.project.ensure_custom_sounds()
+        self._refresh_custom_sounds_ui()
 
     def save_project(self):
         type_id = self.combo_project_type.currentData() or "normal"
@@ -40291,11 +41806,7 @@ class ProjectEditorDialog(QDialog):
         _idx_to_mode = {0: "windchime", 1: "piano", 2: "double_ding", 3: "urgent_beep",
                         4: "long_buzz", 5: "alarm_rise", 6: "ocean_wave", 7: "synth_arp", 8: "custom"}
         self.project.end_sound_mode = _idx_to_mode.get(self.combo_end_sound_mode.currentIndex(), "windchime")
-        if self.project.end_sound_mode != "custom":
-            self.project.custom_sound_path = ""
-            self.project.custom_sound_start = 0
-            self.project.custom_sound_end = 0
-            self.project.custom_sound_volume = 1.0
+        self.project.ensure_custom_sounds()
 
         if is_recurring:
             self.project.project_type = "recurring"
@@ -42051,24 +43562,85 @@ class DebugConsole(QDialog):
         if monitor is None:
             self.write_error(tr("debug_perf_monitor_unavailable"))
             return
-        if arg in ("", "toggle"):
+        token = (arg or "").strip().lower()
+        if token in ("", "toggle"):
             enabled = monitor.toggle()
-        elif arg in ("on", "enable", "1", "true"):
+        elif token in ("on", "enable", "1", "true"):
             enabled = monitor.set_enabled(True)
-        elif arg in ("off", "disable", "0", "false"):
+        elif token in ("off", "disable", "0", "false"):
             enabled = monitor.set_enabled(False)
+        elif token in ("all", "reset"):
+            monitor.set_target_window(None)
+            enabled = monitor.set_enabled(True)
+            self._sync_perf_toggle(enabled)
+            self.write_success(tr("debug_perf_target_all"))
+            return
+        elif token in ("windows", "list", "ls"):
+            self._write_perf_windows()
+            return
+        elif token.startswith("watch"):
+            parts = token.split(maxsplit=1)
+            if len(parts) < 2:
+                self.write_error(tr("debug_usage_perf"))
+                return
+            self._perf_watch_index(parts[1])
+            return
         else:
             self.write_error(tr("debug_usage_perf"))
             return
+        self._sync_perf_toggle(enabled)
+        if enabled:
+            self.write_success(tr("debug_perf_monitor_on"))
+        else:
+            self.write_info(tr("debug_perf_monitor_off"))
+
+    def _sync_perf_toggle(self, enabled):
         toggle = getattr(self, "perf_toggle", None)
         if toggle is not None:
             toggle.blockSignals(True)
             toggle.setChecked(bool(enabled))
             toggle.blockSignals(False)
-        if enabled:
-            self.write_success(tr("debug_perf_monitor_on"))
-        else:
-            self.write_info(tr("debug_perf_monitor_off"))
+
+    def _write_perf_windows(self):
+        monitor = getattr(self.app, "performance_monitor", None)
+        if monitor is None:
+            self.write_error(tr("debug_perf_monitor_unavailable"))
+            return
+        wins = monitor.available_windows()
+        if not wins:
+            self.write_warning(tr("debug_perf_no_windows"))
+            return
+        target = monitor.target_window()
+        self.write(tr("debug_perf_windows_header"), color="cyan")
+        for idx, win in enumerate(wins):
+            title = str(win.windowTitle() or "")
+            project = getattr(win, "project", None)
+            name = title or str(getattr(project, "name", "") or "") or type(win).__name__
+            mark = " *" if target is win else ""
+            self.write(f"  [{idx}] {type(win).__name__} | {name} | {win.width()}x{win.height()}{mark}")
+
+    def _perf_watch_index(self, value):
+        monitor = getattr(self.app, "performance_monitor", None)
+        if monitor is None:
+            self.write_error(tr("debug_perf_monitor_unavailable"))
+            return
+        try:
+            idx = int(str(value).strip())
+        except Exception:
+            self.write_error(tr("debug_perf_index_invalid"))
+            return
+        wins = monitor.available_windows()
+        if not (0 <= idx < len(wins)):
+            self.write_error(tr("debug_perf_index_invalid"))
+            return
+        target = wins[idx]
+        title = str(target.windowTitle() or "")
+        project = getattr(target, "project", None)
+        name = title or str(getattr(project, "name", "") or "") or type(target).__name__
+        monitor.set_target_window(target)
+        enabled = monitor.set_enabled(True)
+        self._sync_perf_toggle(enabled)
+        self.write_success(tr("debug_perf_target_set").format(index=idx, name=name))
 
     def _cmd_perf_info(self):
         import threading, gc
@@ -42520,6 +44092,14 @@ class DebugConsole(QDialog):
         def list_all_shortcuts():
             self.show_help()
         self.locals["list_all_shortcuts"] = list_all_shortcuts
+
+        def perf_windows():
+            self._write_perf_windows()
+        self.locals["perf_windows"] = perf_windows
+
+        def perf_watch(index):
+            self._perf_watch_index(index)
+        self.locals["perf_watch"] = perf_watch
 
     def show_help(self):
         self.write(tr("debug_help_text").format(version=self.app.current_version).strip(), color="white")
@@ -43504,7 +45084,19 @@ class V5PreviewBanner(QWidget):
         fs = fp.pixelSize() * (cap_p / cap)
         fp.setPixelSize(max(8, int(round(fs))))
         fp.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, max(0.0, hh * 0.010))
-        layout = {"font_p": fp, "x0": w * 0.14, "baseline": hh * 0.532}
+        text = "Official version"
+        x0 = w * 0.14
+        max_w = max(24.0, w * _V5B_DIGIT_CX - hh * 0.28 - x0 - w * 0.02)
+        fm = QFontMetricsF(fp)
+        tw = fm.horizontalAdvance(text)
+        if tw > max_w and tw > 0.0:
+            fp.setPixelSize(max(8, int(round(fp.pixelSize() * max_w / tw))))
+            fm = QFontMetricsF(fp)
+            tw = fm.horizontalAdvance(text)
+            if tw > max_w and tw > 0.0:
+                spacing = max(0.0, fp.letterSpacing() - (tw - max_w) / max(1, len(text) - 1))
+                fp.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, spacing)
+        layout = {"font_p": fp, "x0": x0, "baseline": hh * 0.532, "text": text}
         self._type_key = key
         self._type_cache = layout
         return layout
@@ -43517,7 +45109,7 @@ class V5PreviewBanner(QWidget):
         painter.setOpacity(max(0.0, min(1.0, alpha)))
         painter.setFont(lay["font_p"])
         painter.setPen(pal["text"])
-        painter.drawText(QPointF(lay["x0"], lay["baseline"]), "Preview")
+        painter.drawText(QPointF(lay["x0"], lay["baseline"]), lay.get("text") or "Official version")
         painter.restore()
 
     def _paint_fallback(self, painter, w, h, pal, alpha):
@@ -54875,7 +56467,7 @@ class GuideController(QObject):
         app = self.app
         has_projects = bool(getattr(app, "projects", None))
         replay = getattr(app, "_onboarding_mode", "full") == "replay"
-        if has_projects or replay:
+        if has_projects and not replay:
             steps = [
                 {"key": "project", "tab": "project", "kind": "widget",
                  "target": lambda: getattr(app, "list_proj", None),
@@ -54890,8 +56482,11 @@ class GuideController(QObject):
         else:
             steps = [
                 {"key": "empty", "tab": "project", "kind": "widget",
-                 "target": lambda: getattr(app, "lbl_proj_empty", None) or getattr(app, "list_proj", None),
-                 "title": "project_management", "body": "onb_tour_empty_body"},
+                 "target": lambda: getattr(app, "lbl_proj_empty", None) if (
+                     getattr(app, "lbl_proj_empty", None) is not None
+                     and app.lbl_proj_empty.isVisible()) else getattr(app, "list_proj", None),
+                 "title": "project_management",
+                 "body": "onb_tour_project_body" if (replay and has_projects) else "onb_tour_empty_body"},
                 {"key": "add", "tab": "project", "kind": "widget", "action": True,
                  "target": lambda: getattr(app, "btn_add_project", None),
                  "title": "onb_tour_add_title", "body": "onb_tour_add_body"},
@@ -55051,18 +56646,20 @@ class GuideController(QObject):
             app.apply_skin_to_project(project, classic, None, mode="system", persist=False)
         if type_id == "recurring":
             project.recur_weekdays = [0, 1, 2, 3, 4]
-        app.projects.append(project)
-        item = QListWidgetItem()
-        item.setText(app._format_proj_item_text(project, len(app.projects) - 1))
-        app._set_proj_item_icon(item, project)
-        item.setData(Qt.ItemDataRole.UserRole, project.name)
-        app.list_proj.addItem(item)
-        app.list_proj.setCurrentRow(len(app.projects) - 1)
-        app._refresh_proj_empty_state()
-        app.save_config(force=True)
-        app.create_windows()
-        self._hide_new_windows()
-        self._append_window_steps()
+        replay = getattr(app, "_onboarding_mode", "full") == "replay"
+        if not replay:
+            app.projects.append(project)
+            item = QListWidgetItem()
+            item.setText(app._format_proj_item_text(project, len(app.projects) - 1))
+            app._set_proj_item_icon(item, project)
+            item.setData(Qt.ItemDataRole.UserRole, project.name)
+            app.list_proj.addItem(item)
+            app.list_proj.setCurrentRow(len(app.projects) - 1)
+            app._refresh_proj_empty_state()
+            app.save_config(force=True)
+            app.create_windows()
+            self._hide_new_windows()
+            self._append_window_steps()
         editor = ProjectEditorDialog(app, project, app.settings_dlg)
         self._editor = editor
         self._editor_done = False
@@ -55637,19 +57234,8 @@ class GuideController(QObject):
         editor = self._editor
         if files and editor is not None:
             file_path = files[0]
-            sounds_dir = os.path.join(self.app.data_dir, "sounds")
             try:
-                os.makedirs(sounds_dir, exist_ok=True)
-                dest = os.path.join(sounds_dir, os.path.basename(file_path))
-                if os.path.abspath(file_path) != os.path.abspath(dest):
-                    import shutil
-                    shutil.copy2(file_path, dest)
-                rel = os.path.relpath(dest, self.app.data_dir)
-                editor.project.custom_sound_path = rel
-                editor.project.custom_sound_start = 0
-                editor.project.custom_sound_end = 0
-                editor.project.custom_sound_volume = 1.0
-                editor._open_custom_sound_editor(rel, is_new=True)
+                editor.add_custom_sound_file(file_path)
             except Exception as e:
                 QMessageBox.critical(editor, tr("error_title"),
                                      tr("sound_copy_failed").format(error=e))
@@ -56410,12 +57996,6 @@ class UiSurfaceHost(QWidget):
                         visible = False
                 except Exception:
                     pass
-                if visible:
-                    try:
-                        if not (top.isActiveWindow() or self._overlay_window.isActiveWindow()):
-                            visible = False
-                    except Exception:
-                        pass
             if visible and QApplication.activeModalWidget() is not None:
                 visible = False
             if visible:
@@ -56425,7 +58005,11 @@ class UiSurfaceHost(QWidget):
                     self._overlay_window.setGeometry(rect)
                 if not self._overlay_window.isVisible():
                     self._overlay_window.show()
-                self._overlay_window.raise_()
+                try:
+                    if top is not None and (top.isActiveWindow() or self._overlay_window.isActiveWindow()):
+                        self._overlay_window.raise_()
+                except RuntimeError:
+                    pass
             elif self._overlay_window.isVisible():
                 self._overlay_window.hide()
         except RuntimeError:
@@ -57326,7 +58910,7 @@ class ClickFeedbackManager(QObject):
         e = self._strength_curve()
         level = self.level
         wash_hex = base_hex if (primary or danger) else (tc.get("text_color") or base_hex)
-        if level == "reduced":
+        if level == "reduced" or point_only:
             fill = QColor(wash_hex)
             fill.setAlpha(max(4, min(255, int(round(24 * (0.45 + 0.60 * e) * (0.72 if primary else 1.0) * (0.8 if point_only else 1.0))))))
             glow = QColor(base_hex)
@@ -57340,32 +58924,6 @@ class ClickFeedbackManager(QObject):
                 "hover": QColor(base_hex), "pulse": QColor(base_hex),
                 "primary": primary, "ripple_radius": 0.0, "pulse_scale": 1.0,
                 "point_only": point_only,
-            }
-        if point_only:
-            glow = QColor(base_hex)
-            glow.setAlpha(max(0, min(255, int(round(76 * e * (0.85 if rapid else 1.0))))))
-            ripple_a = max(0, min(255, int(round(94 * e * (0.85 if rapid else 1.0)))))
-            if rapid:
-                ripple_dur = int(round(140 + 60 * e))
-                ripple_radius = max(12.0, min(40.0, round(10 + 11 * e)))
-            elif level == "rich":
-                ripple_dur = int(round(280 + 70 * e))
-                ripple_radius = max(16.0, min(64.0, round(22 + 18 * e)))
-            else:
-                ripple_dur = int(round(190 + 50 * e))
-                ripple_radius = max(14.0, min(52.0, round(16 + 14 * e)))
-            fill = QColor(wash_hex)
-            fill.setAlpha(0)
-            pulse = QColor(base_hex)
-            pulse.setAlpha(255)
-            return {
-                "level": level, "fill": fill, "glow": glow,
-                "glow_radius": max(10.0, round(32 * (0.7 + 0.3 * e) * (0.8 if rapid else 1.0))),
-                "ripple": QColor(base_hex), "ripple_alpha": ripple_a,
-                "ripple_dur": ripple_dur, "halo_alpha": 0, "scale_target": 1.0,
-                "hover": QColor(base_hex), "pulse": pulse, "primary": False,
-                "ripple_radius": float(ripple_radius),
-                "pulse_scale": 0.78 if rapid else 1.0, "point_only": True,
             }
         primary_factor = 0.72 if primary else 1.0
         rapid_factor = 0.78 if rapid else 1.0
@@ -57757,12 +59315,6 @@ class ClickFeedbackManager(QObject):
                     overlay.release(state["key"])
                 except Exception:
                     pass
-            if self.level != "reduced":
-                try:
-                    global_pos = info["win"].mapToGlobal(state["point"])
-                except Exception:
-                    global_pos = QCursor.pos()
-                self._pulse_at(global_pos, state["style"])
             QTimer.singleShot(0, self._refresh_hover)
             return
         if self.level == "reduced":
@@ -59072,9 +60624,10 @@ class PluginStartupSplash(QWidget):
 
 class PerformanceOverlay(QWidget):
 
-    def __init__(self, monitor, parent=None):
-        super().__init__(parent)
+    def __init__(self, monitor, window=None, parent=None):
+        super().__init__(parent if parent is not None else window)
         self._monitor = monitor
+        self._window = window
         self.setFixedSize(176, 86)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
@@ -59112,7 +60665,14 @@ class PerformanceOverlay(QWidget):
         muted = QColor(c.get("secondary_text", "#8B90A0"))
         success = QColor(c.get("success", "#34D399"))
         danger = QColor(c.get("danger", "#F43F5E"))
-        fps = max(0.0, float(getattr(self._monitor, "current_fps", 0.0) or 0.0))
+        stats = None
+        try:
+            if self._window is not None:
+                stats = self._monitor._stats.get(id(self._window))
+        except Exception:
+            stats = None
+        stats = stats or {}
+        fps = max(0.0, float(stats.get("fps", 0.0) or 0.0))
         if fps <= 0.05:
             fps_color = muted
             fps_text = "--"
@@ -59137,8 +60697,8 @@ class PerformanceOverlay(QWidget):
         p.setPen(muted)
         p.drawText(QRectF(11.0 + min(48.0, float(num_w)) + 5.0, 9.0, 36.0, 20.0),
                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, tr("perf_hud_fps"))
-        low1 = max(0.0, float(getattr(self._monitor, "low1_fps", 0.0) or 0.0))
-        low01 = max(0.0, float(getattr(self._monitor, "low01_fps", 0.0) or 0.0))
+        low1 = max(0.0, float(stats.get("low1", 0.0) or 0.0))
+        low01 = max(0.0, float(stats.get("low01", 0.0) or 0.0))
         label_font = QFont(get_ui_font(), 6)
         value_font = QFont("Bahnschrift", 8, QFont.Weight.Bold)
         for row_index, label, value in ((0, tr("perf_hud_low1"), low1),
@@ -59169,7 +60729,7 @@ class PerformanceOverlay(QWidget):
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(chart_bg)
         p.drawRoundedRect(chart, 4.0, 4.0)
-        history = list(getattr(self._monitor, "history", []) or [])[-40:]
+        history = list(stats.get("history", []) or [])[-40:]
         slots = 40
         slot_w = chart.width() / float(slots)
         bar_w = max(1.5, slot_w - 1.4)
@@ -59213,23 +60773,15 @@ class PerformanceMonitor(QObject):
         self.app = app
         self.enabled = False
         self.overlays = {}
-        self.frame_times = []
-        self.history = []
-        self.current_fps = 0.0
-        self.low1_fps = 0.0
-        self.low01_fps = 0.0
-        self._bucket_frames = 0
-        self._bucket_time = 0.0
-        self._last_tick_ms = 0.0
-        self._hud_last_ms = 0.0
+        self._stats = {}
+        self.target_window_id = None
         self._clock = QElapsedTimer()
-        self._frame_timer = QTimer(self)
-        self._frame_timer.setTimerType(Qt.TimerType.PreciseTimer)
-        self._frame_timer.setInterval(16)
-        self._frame_timer.timeout.connect(self._frame_tick)
         self._sync_timer = QTimer(self)
         self._sync_timer.setInterval(180)
         self._sync_timer.timeout.connect(self._sync_windows)
+        self._house_timer = QTimer(self)
+        self._house_timer.setInterval(100)
+        self._house_timer.timeout.connect(self._housekeeping)
 
     def is_enabled(self):
         return bool(self.enabled)
@@ -59240,77 +60792,210 @@ class PerformanceMonitor(QObject):
             return self.enabled
         self.enabled = enabled
         if enabled:
-            self.frame_times = []
-            self.history = []
-            self.current_fps = 0.0
-            self.low1_fps = 0.0
-            self.low01_fps = 0.0
-            self._bucket_frames = 0
-            self._bucket_time = 0.0
-            self._last_tick_ms = 0.0
-            self._hud_last_ms = 0.0
             self._clock.restart()
-            self._frame_timer.start()
+            try:
+                self.app.installEventFilter(self)
+            except Exception:
+                pass
+            self._reset_stats()
             self._sync_timer.start()
+            self._house_timer.start()
             self._sync_windows()
         else:
-            self._frame_timer.stop()
             self._sync_timer.stop()
+            self._house_timer.stop()
+            try:
+                self.app.removeEventFilter(self)
+            except Exception:
+                pass
             for overlay in list(self.overlays.values()):
                 try:
                     overlay.deleteLater()
                 except Exception:
                     pass
             self.overlays.clear()
+            self._stats.clear()
         return self.enabled
 
     def toggle(self):
         return self.set_enabled(not self.enabled)
 
-    def _frame_tick(self):
-        now = self._clock.nsecsElapsed() / 1000000.0
-        if self._last_tick_ms <= 0.0:
-            self._last_tick_ms = now
-            self._hud_last_ms = now
-            return
-        dt = max(0.01, now - self._last_tick_ms)
-        self._last_tick_ms = now
-        if dt > 1000.0:
-            dt = 1000.0
-        self.frame_times.append(dt)
-        if len(self.frame_times) > 1800:
-            del self.frame_times[:len(self.frame_times) - 1800]
-        self._bucket_frames += 1
-        self._bucket_time += dt
-        span = now - self._hud_last_ms
-        if span >= 100.0:
-            self._hud_last_ms = now
-            self.current_fps = 1000.0 * self._bucket_frames / max(1.0, span)
-            self._bucket_frames = 0
-            self._bucket_time = 0.0
-            self._recompute_lows()
-            self.history.append(self.current_fps)
-            if len(self.history) > 40:
-                del self.history[:len(self.history) - 40]
-            for overlay in list(self.overlays.values()):
-                try:
-                    overlay.update()
-                except RuntimeError:
-                    pass
+    def _reset_stats(self):
+        self._stats = {}
+        for overlay in list(self.overlays.values()):
+            try:
+                overlay.update()
+            except RuntimeError:
+                pass
 
-    def _recompute_lows(self):
-        total = len(self.frame_times)
-        if total <= 0:
-            self.low1_fps = 0.0
-            self.low01_fps = 0.0
+    def _make_stats(self):
+        return {
+            "frame_times": [], "history": [], "fps": 0.0,
+            "low1": 0.0, "low01": 0.0,
+            "bucket_frames": 0, "bucket_start": 0.0,
+            "last_paint": 0.0, "last_frame": 0.0,
+            "idle": True,
+        }
+
+    def available_windows(self):
+        out = []
+        try:
+            tops = list(QApplication.topLevelWidgets())
+        except Exception:
+            tops = []
+        for win in tops:
+            if self._eligible_window(win):
+                out.append(win)
+        out.sort(key=lambda w: (type(w).__name__, str(w.windowTitle() or ""), id(w)))
+        return out
+
+    def target_window(self):
+        if self.target_window_id is None:
+            return None
+        try:
+            for win in QApplication.topLevelWidgets():
+                if id(win) == self.target_window_id and self._eligible_window(win):
+                    return win
+        except Exception:
+            pass
+        return None
+
+    def set_target_window(self, win):
+        self.target_window_id = id(win) if win is not None else None
+        if self.enabled:
+            self._reset_stats()
+            self._sync_windows()
+        return True
+
+    def set_target_index(self, index):
+        if index is None:
+            return self.set_target_window(None)
+        wins = self.available_windows()
+        try:
+            idx = int(index)
+        except Exception:
+            return False
+        if not (0 <= idx < len(wins)):
+            return False
+        target = wins[idx]
+        self.target_window_id = id(target)
+        if self.enabled:
+            self._reset_stats()
+            self._sync_windows()
+        return True
+
+    def _monitored(self, win):
+        if win is None:
+            return False
+        if self.target_window_id is not None and id(win) != self.target_window_id:
+            return False
+        return True
+
+    def eventFilter(self, obj, event):
+        if not self.enabled:
+            return False
+        try:
+            if event.type() != QEvent.Type.Paint:
+                return False
+            if not isinstance(obj, QWidget):
+                return False
+            if type(obj).__name__ in self._SKIP_CLASSES:
+                return False
+            win = obj.window()
+            if win is None or type(win).__name__ in self._SKIP_CLASSES:
+                return False
+            key = id(win)
+            stat = self._stats.get(key)
+            if stat is None:
+                return False
+            now = self._clock.nsecsElapsed() / 1000000.0
+            if now - float(stat.get("last_paint") or 0.0) < 3.0:
+                return False
+            stat["last_paint"] = now
+            last_frame = float(stat.get("last_frame") or 0.0)
+            if last_frame > 0.0:
+                dt = max(0.01, now - last_frame)
+                if dt < 1000.0:
+                    frame_times = stat["frame_times"]
+                    frame_times.append(dt)
+                    if len(frame_times) > 1800:
+                        del frame_times[:len(frame_times) - 1800]
+            stat["last_frame"] = now
+            stat["idle"] = False
+            if float(stat.get("bucket_start") or 0.0) <= 0.0:
+                stat["bucket_start"] = now
+            stat["bucket_frames"] = int(stat.get("bucket_frames") or 0) + 1
+            start = float(stat.get("bucket_start") or now)
+            span = now - start
+            if span >= 100.0:
+                stat["fps"] = 1000.0 * int(stat["bucket_frames"]) / max(1.0, span)
+                stat["bucket_frames"] = 0
+                stat["bucket_start"] = now
+                self._recompute_window_lows(stat)
+                history = stat["history"]
+                history.append(stat["fps"])
+                if len(history) > 40:
+                    del history[:len(history) - 40]
+                self._update_overlay(win)
+        except Exception:
+            pass
+        return False
+
+    def _recompute_window_lows(self, stat):
+        times = stat.get("frame_times") or []
+        if not times:
+            stat["low1"] = 0.0
+            stat["low01"] = 0.0
             return
-        worst = sorted(self.frame_times, reverse=True)
+        worst = sorted(times, reverse=True)
+        total = len(worst)
         n1 = max(1, int(math.ceil(total * 0.01)))
         n01 = max(1, int(math.ceil(total * 0.001)))
         sum1 = sum(worst[:n1])
         sum01 = sum(worst[:n01])
-        self.low1_fps = (1000.0 * n1 / sum1) if sum1 > 0 else 0.0
-        self.low01_fps = (1000.0 * n01 / sum01) if sum01 > 0 else 0.0
+        stat["low1"] = (1000.0 * n1 / sum1) if sum1 > 0 else 0.0
+        stat["low01"] = (1000.0 * n01 / sum01) if sum01 > 0 else 0.0
+
+    def _update_overlay(self, win):
+        overlay = self.overlays.get(id(win))
+        if overlay is None:
+            return
+        try:
+            overlay.update()
+        except RuntimeError:
+            self.overlays.pop(id(win), None)
+
+    def _housekeeping(self):
+        if not self.enabled:
+            return
+        now = self._clock.nsecsElapsed() / 1000000.0
+        for key in list(self._stats.keys()):
+            stat = self._stats.get(key)
+            if stat is None:
+                continue
+            last = float(stat.get("last_frame") or 0.0)
+            if last > 0.0 and now - last > 450.0:
+                stat["idle"] = True
+                stat["fps"] = 0.0
+                stat["low1"] = 0.0
+                stat["low01"] = 0.0
+                stat["frame_times"] = []
+                stat["bucket_frames"] = 0
+                stat["bucket_start"] = 0.0
+                stat["last_frame"] = 0.0
+                stat["last_paint"] = 0.0
+                history = stat.get("history")
+                if isinstance(history, list):
+                    history.append(0.0)
+                    if len(history) > 40:
+                        del history[:len(history) - 40]
+                for overlay in list(self.overlays.values()):
+                    try:
+                        if overlay._window is not None and id(overlay._window) == key:
+                            overlay.update()
+                            break
+                    except RuntimeError:
+                        pass
 
     def _eligible_window(self, win):
         try:
@@ -59346,8 +61031,11 @@ class PerformanceMonitor(QObject):
             y = max(8, win.height() - overlay.height() - 10)
         else:
             y = 10
-        overlay.setGeometry(x, y, overlay.width(), overlay.height())
-        overlay.raise_()
+        rect = QRect(x, y, overlay.width(), overlay.height())
+        changed = overlay.geometry() != rect
+        if changed:
+            overlay.setGeometry(rect)
+        return changed
 
     def _sync_windows(self):
         if not self.enabled:
@@ -59357,6 +61045,39 @@ class PerformanceMonitor(QObject):
         except Exception:
             return
         alive = {id(win) for win in tops}
+        active_keys = set()
+        for win in tops:
+            key = id(win)
+            overlay = self.overlays.get(key)
+            ok = self._eligible_window(win) and self._monitored(win)
+            if not ok:
+                if overlay is not None:
+                    try:
+                        overlay.hide()
+                    except RuntimeError:
+                        self.overlays.pop(key, None)
+                continue
+            active_keys.add(key)
+            if key not in self._stats:
+                self._stats[key] = self._make_stats()
+            created = False
+            if overlay is None:
+                try:
+                    overlay = PerformanceOverlay(self, win, win)
+                except Exception:
+                    continue
+                self.overlays[key] = overlay
+                created = True
+            try:
+                if not overlay.isVisible():
+                    overlay.show()
+                    created = True
+                changed = self._position_overlay(win, overlay)
+                if created or changed:
+                    overlay.raise_()
+                    overlay.update()
+            except RuntimeError:
+                self.overlays.pop(key, None)
         for key in list(self.overlays.keys()):
             if key not in alive:
                 overlay = self.overlays.pop(key, None)
@@ -59365,29 +61086,9 @@ class PerformanceMonitor(QObject):
                         overlay.deleteLater()
                     except Exception:
                         pass
-        for win in tops:
-            key = id(win)
-            overlay = self.overlays.get(key)
-            if not self._eligible_window(win):
-                if overlay is not None:
-                    try:
-                        overlay.hide()
-                    except RuntimeError:
-                        self.overlays.pop(key, None)
-                continue
-            if overlay is None:
-                try:
-                    overlay = PerformanceOverlay(self, win)
-                except Exception:
-                    continue
-                self.overlays[key] = overlay
-            try:
-                overlay.show()
-                self._position_overlay(win, overlay)
-                overlay.update()
-            except RuntimeError:
-                self.overlays.pop(key, None)
-
+        for key in list(self._stats.keys()):
+            if key not in active_keys:
+                self._stats.pop(key, None)
 
 class CountdownApp(QApplication):
 
@@ -59412,8 +61113,8 @@ class CountdownApp(QApplication):
         install_qt_translations()
         self.setQuitOnLastWindowClosed(False)
 
-        self.current_version = "5.0.0"
-        self.build_version = "20261219X"
+        self.current_version = "5.1.0"
+        self.build_version = "20270101L"
         self.python_version = sys.version.split()[0]
         self.global_font = "Microsoft YaHei"
         self.current_theme = "system"
@@ -59496,7 +61197,7 @@ class CountdownApp(QApplication):
         self.enable_gpu_acceleration = False
         self.editor_splitter = ""
 
-        self.dynamic_bg_registry = {"stars": "bg_name_stars", "particles": "bg_name_particles", "aurora": "bg_name_aurora", "sky": "bg_name_sky", "tide": "bg_name_tide"}
+        self.dynamic_bg_registry = {"ink": "bg_name_ink", "prism": "bg_name_prism", "clockwork": "bg_name_clockwork", "contour": "bg_name_contour", "tide": "bg_name_tide"}
         self.dynamic_bg_classes = {}
         self.float_widget_registry = {}
         self.custom_widget_registry = {}
@@ -59528,6 +61229,8 @@ class CountdownApp(QApplication):
         self.load_languages()
         self.load_poems()
         self.load_config()
+        if "--safe-mode" in sys.argv:
+            self.global_disable_all_plugins = True
         self._motion_director.set_level(self.ui_motion_level)
         if getattr(self, "click_feedback", None) is not None:
             self.click_feedback.set_level(self.ui_motion_level)
@@ -60333,14 +62036,10 @@ class CountdownApp(QApplication):
             "ocean_wave": "ocean_wave.wav",
             "synth_arp": "synth_arp.wav",
         }
+        resolved = None
         if mode == 'custom':
-            cust = getattr(proj, 'custom_sound_path', '')
-            if not cust:
-                sound_path = None
-            elif os.path.isabs(cust):
-                sound_path = cust
-            else:
-                sound_path = os.path.join(self.data_dir, cust)
+            resolved = resolve_project_custom_sound(proj, self.data_dir)
+            sound_path = resolved[0] if resolved else None
         else:
             fname = sound_map.get(mode, "windchime.wav")
             sound_path = os.path.join(self.data_dir, 'sounds', fname)
@@ -60348,11 +62047,8 @@ class CountdownApp(QApplication):
             log_message(f"提示音文件不可用，跳过播放: {sound_path}", "WARNING")
             return
         self._sound_playing_flag = True
-        if mode == "custom":
-            play_sound_file(sound_path,
-                            getattr(proj, "custom_sound_start", 0),
-                            getattr(proj, "custom_sound_end", 0),
-                            getattr(proj, "custom_sound_volume", 1.0))
+        if mode == "custom" and resolved:
+            play_sound_file(sound_path, resolved[1], resolved[2], resolved[3])
         else:
             play_sound_file(sound_path)
         QTimer.singleShot(3000, self._reset_sound_flag)
@@ -62029,6 +63725,7 @@ class CountdownApp(QApplication):
                 continue
             name = info.get('name') or page_id
             page = QWidget()
+            page.installEventFilter(self)
             layout = QVBoxLayout(page)
             layout.setContentsMargins(0, 0, 0, 0)
             layout.setSpacing(0)
@@ -62158,11 +63855,31 @@ class CountdownApp(QApplication):
             return None
         page._plugin_overlay = overlay
         page._plugin_settings_widget = embedded
-        page.destroyed.connect(lambda *_, ov=overlay: ov.deleteLater())
+        page.installEventFilter(self)
+        def _dispose_overlay(*_args, ov=overlay):
+            try:
+                ov.close()
+                ov.deleteLater()
+            except RuntimeError:
+                pass
+        page.destroyed.connect(_dispose_overlay)
         placeholder = getattr(page, "_plugin_placeholder", None)
         if placeholder is not None:
             placeholder.hide()
         return overlay
+
+    def eventFilter(self, obj, event):
+        try:
+            etype = event.type()
+            if etype in (QEvent.Type.Move, QEvent.Type.Resize, QEvent.Type.Show, QEvent.Type.Hide):
+                dlg = getattr(self, "settings_dlg", None)
+                if obj is dlg or obj is getattr(self, "settings_tabs", None):
+                    self._sync_plugin_page_overlays()
+                elif getattr(obj, "_plugin_overlay", None) is not None or getattr(obj, "_plugin_remote_factory", None) is not None:
+                    self._sync_plugin_page_overlays()
+        except Exception:
+            pass
+        return False
 
     def _sync_plugin_page_overlays(self):
         dlg = getattr(self, "settings_dlg", None)
@@ -62171,7 +63888,7 @@ class CountdownApp(QApplication):
         visible = False
         active = None
         try:
-            visible = bool(dlg is not None and dlg.isVisible() and dlg.isEnabled())
+            visible = bool(dlg is not None and dlg.isVisible() and dlg.isEnabled() and not dlg.isMinimized())
             if visible and QApplication.activeModalWidget() is not None:
                 visible = False
             if visible and tabs is not None:
@@ -62189,20 +63906,26 @@ class CountdownApp(QApplication):
                 continue
             try:
                 active_ok = bool(visible and page is active and page.isVisible())
-                if active_ok and dlg is not None:
-                    active_ok = bool(dlg.isActiveWindow() or overlay.isActiveWindow())
                 if active_ok:
+                    bg = get_theme_colors(self.theme).get("dark_bg", "#12141C")
+                    qss = f"QWidget#pluginSettingsOverlay {{ background-color: {bg}; }}"
+                    if overlay.styleSheet() != qss:
+                        overlay.setStyleSheet(qss)
                     tl = page.mapToGlobal(QPoint(0, 0))
                     rect = QRect(tl.x(), tl.y(), max(1, page.width()), max(1, page.height()))
                     if overlay.geometry() != rect:
-                        overlay.setGeometry(rect)
+                        if overlay.size() == rect.size():
+                            overlay.move(rect.topLeft())
+                        else:
+                            overlay.setGeometry(rect)
                     if not overlay.isVisible():
                         overlay.show()
-                    overlay.raise_()
+                    if dlg is not None and (dlg.isActiveWindow() or overlay.isActiveWindow()):
+                        overlay.raise_()
                 elif overlay.isVisible():
                     overlay.hide()
             except RuntimeError:
-                pass
+                page._plugin_overlay = None
 
     def _hide_plugin_page_overlays(self):
         for page in list((getattr(self, "_plugin_settings_page_widgets", {}) or {}).values()):
@@ -62211,7 +63934,7 @@ class CountdownApp(QApplication):
                 try:
                     overlay.hide()
                 except RuntimeError:
-                    pass
+                    page._plugin_overlay = None
 
     def _remove_plugin_settings_pages(self):
         tabs = getattr(self, 'settings_tabs', None)
@@ -62220,9 +63943,14 @@ class CountdownApp(QApplication):
             for page_id, page in list(widgets.items()):
                 try:
                     overlay = getattr(page, "_plugin_overlay", None)
+                    page._plugin_overlay = None
+                    page._plugin_settings_widget = None
                     if overlay is not None:
-                        overlay.close()
-                        overlay.deleteLater()
+                        try:
+                            overlay.close()
+                            overlay.deleteLater()
+                        except RuntimeError:
+                            pass
                     index = tabs.indexOf(page)
                     if index >= 0:
                         tabs.removeTab(index)
@@ -62376,6 +64104,7 @@ class CountdownApp(QApplication):
         self.settings_dlg.setStyleSheet(get_theme_qss(self.theme) + "\n#settingsRoot { background: transparent; border: none; }")
         self.settings_dlg.setWindowTitle(tr("settings_title"))
         self.settings_dlg.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        self.settings_dlg.installEventFilter(self)
 
         _opt_w, _opt_h = self.get_optimal_window_size(900, 650, "settings")
         self.settings_dlg.setMinimumSize(860, 600)
@@ -63638,6 +65367,7 @@ class CountdownApp(QApplication):
                 self.settings_dlg.activateWindow() if self.settings_dlg else None))
 
         self._last_tab_idx = tabs.currentIndex()
+        tabs.installEventFilter(self)
         self._tab_overlay = None
         def _on_tab_changed(idx):
             self._sync_plugin_page_overlays()
@@ -63836,6 +65566,10 @@ class CountdownApp(QApplication):
                     self.plugin_manager.disable_plugin(plugin)
                 except Exception:
                     pass
+            try:
+                self.plugin_manager._revert_plugin_skins(None)
+            except Exception:
+                pass
             try:
                 self.refresh_plugin_float_widgets()
             except Exception:
@@ -64152,6 +65886,7 @@ class CountdownApp(QApplication):
         item.setData(Qt.ItemDataRole.UserRole, new_proj.name)
         self.list_proj.addItem(item)
         self.list_proj.setCurrentRow(len(self.projects) - 1)
+        self._refresh_proj_empty_state()
         self.create_windows()
         self.save_config(force=True)
         self._refresh_overview()
@@ -64314,7 +66049,10 @@ class CountdownApp(QApplication):
         for w in self.windows:
             if hasattr(w, 'weather_fetcher') and w.weather_fetcher:
                 w.weather_fetcher.clear_geo_cache()
-        self._apply_weather_config_to_windows()
+        for fw in list(getattr(self, "float_widgets", []) or []):
+            fetcher = getattr(getattr(fw, "content", None), "_fetcher", None)
+            if fetcher is not None and hasattr(fetcher, "clear_geo_cache"):
+                fetcher.clear_geo_cache()
         if self.weather_provider == "qweather" and self.qweather_api_key and self.qweather_api_host:
             self._qw_status_state = "saving"
             self.lbl_qw_status.setText(tr("qweather_status_saving"))
@@ -64322,6 +66060,7 @@ class CountdownApp(QApplication):
         else:
             self._qw_status_state = "saved"
             self.lbl_qw_status.setText(tr("qweather_status_saved"))
+        self._apply_weather_config_to_windows()
 
     def _watch_qw_fetch_result(self):
         for w in self.windows:
@@ -64331,6 +66070,15 @@ class CountdownApp(QApplication):
                 except TypeError:
                     pass
                 w.weather_fetcher.weather_updated.connect(self._on_qw_fetch_result)
+        for fw in list(getattr(self, "float_widgets", []) or []):
+            fetcher = getattr(getattr(fw, "content", None), "_fetcher", None)
+            if fetcher is None:
+                continue
+            try:
+                fetcher.weather_updated.disconnect(self._on_qw_fetch_result)
+            except TypeError:
+                pass
+            fetcher.weather_updated.connect(self._on_qw_fetch_result)
         QTimer.singleShot(15000, self._qw_fetch_timeout)
 
     def _qw_fetch_timeout(self):
@@ -64373,15 +66121,33 @@ class CountdownApp(QApplication):
         """将天气配置应用到所有窗口并刷新"""
         qw_key = (self.qweather_api_key or "").strip()
         qw_host = (self.qweather_api_host or "").strip()
+        ready = (self.weather_provider == "custom" or self.weather_provider.startswith("plugin:")
+                 or bool(qw_key and qw_host))
         for w in self.windows:
             if hasattr(w, 'weather_fetcher') and w.weather_fetcher:
                 w.weather_fetcher.api_provider = self.weather_provider
                 w.weather_fetcher.custom_url_template = self.custom_weather_url
                 w.weather_fetcher.qweather_api_key = qw_key
                 w.weather_fetcher.qweather_api_host = qw_host
-                if (self.weather_provider == "custom" or self.weather_provider.startswith("plugin:")
-                        or (qw_key and qw_host)):
+                if ready:
                     w.weather_fetcher.fetch(self._effective_weather_city(w.project.weather_city))
+        for fw in list(getattr(self, "float_widgets", []) or []):
+            content = getattr(fw, "content", None)
+            fetcher = getattr(content, "_fetcher", None)
+            if fetcher is None:
+                continue
+            fetcher.api_provider = self.weather_provider
+            fetcher.custom_url_template = self.custom_weather_url
+            fetcher.qweather_api_key = qw_key
+            fetcher.qweather_api_host = qw_host
+            if hasattr(fetcher, "clear_geo_cache"):
+                fetcher.clear_geo_cache()
+            if ready:
+                refresh = getattr(content, "refresh", None)
+                if callable(refresh):
+                    refresh()
+                else:
+                    fetcher.fetch(self._effective_weather_city(getattr(self, "weather_city", "")))
 
     def _backup_config(self):
         import shutil
@@ -64898,7 +66664,7 @@ class CountdownApp(QApplication):
             base["layouts"] = {k: v for k, v in list(layouts.items())[:8] if isinstance(v, dict)}
             base["background"] = {"type": getattr(project, "background_type", "color"),
                                   "bg_color": getattr(project, "bg_color", ""),
-                                  "dynamic_bg_type": getattr(project, "dynamic_bg_type", "stars")}
+                                  "dynamic_bg_type": getattr(project, "dynamic_bg_type", "tide")}
         return base
 
     def mount_ui_surface(self, dialog, surface_id, ctx_builder=None, command_handler=None, container=None):
@@ -65543,6 +67309,440 @@ class CountdownApp(QApplication):
                     theme.font_family = family
         return theme
 
+def _crash_rgba(color, alpha):
+    c = QColor(color)
+    return f"rgba({c.red()},{c.green()},{c.blue()},{int(alpha)})"
+
+
+class _CrashTitleBar(QWidget):
+    def __init__(self, dialog, colors, parent=None):
+        super().__init__(parent)
+        self._dialog = dialog
+        self._drag_offset = None
+        self.setFixedHeight(46)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(18, 0, 10, 0)
+        layout.setSpacing(8)
+        icon = QLabel(self)
+        icon.setPixmap(app_icon("fa5s.exclamation-triangle", color=colors["danger_icon"]).pixmap(15, 15))
+        icon.setStyleSheet("background: transparent;")
+        layout.addWidget(icon)
+        title = QLabel(tr("crash_fatal_title"), self)
+        title.setStyleSheet(f"color: {colors['text_color']}; font-size: 12px; font-weight: 600; background: transparent;")
+        layout.addWidget(title)
+        layout.addStretch(1)
+        close_btn = QPushButton(self)
+        close_btn.setFixedSize(32, 32)
+        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        close_btn.setIcon(app_icon("fa5s.times", color=colors["secondary_text"]))
+        close_btn.setToolTip(tr("close"))
+        close_btn.setStyleSheet(
+            "QPushButton { background: transparent; border: none; border-radius: 7px; }"
+            f"QPushButton:hover {{ background: {_crash_rgba(colors['danger'], 34)}; }}"
+            "QPushButton:pressed { background: rgba(0,0,0,0.18); }")
+        close_btn.clicked.connect(dialog.reject)
+        layout.addWidget(close_btn)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_offset = event.globalPosition().toPoint() - self._dialog.frameGeometry().topLeft()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event):
+        if self._drag_offset is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            self._dialog.move(event.globalPosition().toPoint() - self._drag_offset)
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        self._drag_offset = None
+        super().mouseReleaseEvent(event)
+
+
+class _CrashFileCard(QPushButton):
+    def __init__(self, icon_name, title, path, colors, parent=None):
+        super().__init__(parent)
+        self._path = path
+        self.setObjectName("crashFileCard")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setMinimumHeight(58)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setToolTip(path)
+        accent = colors["accent"]
+        self.setStyleSheet(
+            f"QPushButton#crashFileCard {{ background-color: {colors['panel']}; border: 1px solid {colors['border']};"
+            f" border-radius: 10px; text-align: left; padding: 0; }}"
+            f"QPushButton#crashFileCard:hover {{ border-color: {accent}; background-color: {colors['alternate']}; }}"
+            f"QPushButton#crashFileCard:pressed {{ background-color: {colors['input']}; }}")
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(12, 8, 10, 8)
+        lay.setSpacing(9)
+        icon = QLabel(self)
+        icon.setFixedSize(20, 20)
+        icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        icon.setPixmap(app_icon(icon_name, color=accent).pixmap(17, 17))
+        icon.setStyleSheet("background: transparent; border: none;")
+        icon.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        lay.addWidget(icon)
+        col = QVBoxLayout()
+        col.setContentsMargins(0, 0, 0, 0)
+        col.setSpacing(1)
+        title_lbl = QLabel(title, self)
+        title_lbl.setStyleSheet(f"color: {colors['text_color']}; font-size: 11px; font-weight: 600; background: transparent; border: none;")
+        title_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        path_lbl = QLabel(self)
+        path_lbl.setStyleSheet(f"color: {colors['secondary_text']}; font-size: 9px; background: transparent; border: none;")
+        path_lbl.setText(QFontMetrics(path_lbl.font()).elidedText(str(path or ""), Qt.TextElideMode.ElideMiddle, 170))
+        path_lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        col.addWidget(title_lbl)
+        col.addWidget(path_lbl)
+        lay.addLayout(col, 1)
+
+
+class CrashRecoveryWindow(QDialog):
+    def __init__(self, tb_text, summary, crash_log, log_path, data_dir):
+        super().__init__()
+        self._tb_text = str(tb_text or "")
+        self._crash_log = str(crash_log or "")
+        self._log_path = str(log_path or "")
+        self._data_dir = str(data_dir or "")
+        self._drag_offset = None
+        theme = get_system_theme()
+        self._dark = bool(getattr(theme, "is_dark", False))
+        tc = get_theme_colors(theme)
+        self._tc = tc
+        pal = flat_palette(self._dark)
+        danger = tc.get("danger_icon") or tc.get("danger") or "#F43F5E"
+        danger_main = tc.get("danger") or "#F43F5E"
+        accent = tc.get("accent") or "#FBBF24"
+        hover = tc.get("hover_accent") or accent
+        text = tc.get("text_color") or pal["ink"].name()
+        dim = tc.get("secondary_text") or "#8B90A0"
+        border = tc.get("border_color") or "#3A3F52"
+        panel = tc.get("panel_bg") or ("#1A1D27" if self._dark else "#F3F4F6")
+        input_bg = tc.get("input_bg") or ("#232634" if self._dark else "#FFFFFF")
+        bg = tc.get("dark_bg") or ("#12141C" if self._dark else "#FFFFFF")
+        alternate = tc.get("alternate_bg") or panel
+        btn_text = tc.get("btn_text") or "#12141C"
+        accent_dark = QColor(accent).darker(112).name()
+        colors = {
+            "danger": danger_main, "danger_icon": danger, "accent": accent,
+            "hover": hover, "accent_dark": accent_dark, "text_color": text,
+            "secondary_text": dim, "border": border, "panel": panel,
+            "input": input_bg, "bg": bg, "alternate": alternate,
+            "btn_text": btn_text, "dark": self._dark,
+        }
+        self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint
+                            | Qt.WindowType.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setWindowTitle(tr("crash_fatal_title"))
+        self.setModal(True)
+        self.setMinimumSize(720, 600)
+        self.resize(780, 660)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(22, 22, 22, 22)
+        card = QFrame(self)
+        card.setObjectName("crashCard")
+        card.setStyleSheet(
+            f"QFrame#crashCard {{ background-color: {bg}; border: 1px solid {border}; border-radius: 14px; }}")
+        shadow = QGraphicsDropShadowEffect(card)
+        shadow.setBlurRadius(36)
+        shadow.setOffset(0, 10)
+        shadow.setColor(QColor(0, 0, 0, 130 if self._dark else 55))
+        card.setGraphicsEffect(shadow)
+        outer.addWidget(card)
+        root = QVBoxLayout(card)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+        root.addWidget(_CrashTitleBar(self, colors, card))
+        body = QVBoxLayout()
+        body.setContentsMargins(26, 6, 26, 22)
+        body.setSpacing(12)
+        root.addLayout(body, 1)
+        hero = QHBoxLayout()
+        hero.setSpacing(14)
+        badge = QLabel(self)
+        badge.setFixedSize(54, 54)
+        badge.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        badge.setPixmap(app_icon("fa5s.exclamation-triangle", color=danger).pixmap(26, 26))
+        badge.setStyleSheet(
+            f"background-color: {_crash_rgba(danger, 32)}; border: 1px solid {_crash_rgba(danger, 70)};"
+            " border-radius: 14px;")
+        hero.addWidget(badge, 0, Qt.AlignmentFlag.AlignTop)
+        hero_text = QVBoxLayout()
+        hero_text.setContentsMargins(0, 0, 0, 0)
+        hero_text.setSpacing(4)
+        headline = QLabel(tr("crash_fatal_title"), self)
+        headline.setStyleSheet(f"color: {text}; font-size: 20px; font-weight: 700; background: transparent;")
+        desc = QLabel(tr("crash_fatal_desc"), self)
+        desc.setWordWrap(True)
+        desc.setStyleSheet(f"color: {dim}; font-size: 12px; background: transparent;")
+        hero_text.addWidget(headline)
+        hero_text.addWidget(desc)
+        hero.addLayout(hero_text, 1)
+        body.addLayout(hero)
+        summary_card = QFrame(self)
+        summary_card.setObjectName("crashSummary")
+        summary_card.setStyleSheet(
+            f"QFrame#crashSummary {{ background-color: {panel}; border: 1px solid {border}; border-radius: 10px; }}")
+        summary_layout = QVBoxLayout(summary_card)
+        summary_layout.setContentsMargins(16, 11, 16, 12)
+        summary_layout.setSpacing(6)
+        summary_head = QHBoxLayout()
+        summary_head.setSpacing(8)
+        summary_caption = QLabel(tr("crash_fatal_summary"), summary_card)
+        summary_caption.setStyleSheet(
+            f"color: {dim}; font-size: 10px; font-weight: 600; background: transparent; letter-spacing: 0.5px;")
+        summary_head.addWidget(summary_caption)
+        summary_head.addStretch(1)
+        app = QApplication.instance()
+        version = str(getattr(app, "current_version", "") or "") if app is not None else ""
+        build = str(getattr(app, "build_version", "") or "") if app is not None else ""
+        time_lbl = QLabel(tr("crash_fatal_time").format(time=datetime.now().strftime("%Y-%m-%d %H:%M:%S")), summary_card)
+        time_lbl.setStyleSheet(f"color: {dim}; font-size: 10px; background: transparent;")
+        summary_head.addWidget(time_lbl)
+        if version:
+            ver_lbl = QLabel(tr("crash_fatal_version").format(version=version, build=build), summary_card)
+            ver_lbl.setStyleSheet(f"color: {dim}; font-size: 10px; background: transparent;")
+            summary_head.addWidget(ver_lbl)
+        summary_layout.addLayout(summary_head)
+        summary_text = QLabel(str(summary or "Unknown error"), summary_card)
+        summary_text.setWordWrap(True)
+        summary_text.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        summary_text.setStyleSheet(
+            f"color: {danger}; font-size: 13px; font-weight: 600; background: transparent;"
+            " font-family: 'Cascadia Mono','Consolas','Microsoft YaHei';")
+        summary_layout.addWidget(summary_text)
+        body.addWidget(summary_card)
+        detail_head = QHBoxLayout()
+        detail_head.setSpacing(8)
+        detail_title = QLabel(tr("crash_fatal_detail"), self)
+        detail_title.setStyleSheet(f"color: {text}; font-size: 12px; font-weight: 600; background: transparent;")
+        detail_head.addWidget(detail_title)
+        detail_head.addStretch(1)
+        copy_btn = QPushButton(tr("crash_dialog_copy"), self)
+        copy_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        copy_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        copy_btn.setIcon(app_icon("fa5s.copy", color=accent))
+        copy_btn.setStyleSheet(
+            f"QPushButton {{ background: transparent; color: {accent}; border: 1px solid {border};"
+            " border-radius: 6px; padding: 4px 10px; font-size: 11px; }"
+            f"QPushButton:hover {{ background-color: {panel}; border-color: {accent}; }}"
+            "QPushButton:pressed { background-color: rgba(127,127,127,0.18); }")
+        copy_btn.clicked.connect(self._copy_details)
+        detail_head.addWidget(copy_btn)
+        body.addLayout(detail_head)
+        self.trace_edit = QPlainTextEdit(self)
+        self.trace_edit.setReadOnly(True)
+        self.trace_edit.setPlainText(self._tb_text)
+        self.trace_edit.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        self.trace_edit.setMinimumHeight(176)
+        self.trace_edit.setStyleSheet(
+            f"QPlainTextEdit {{ background-color: {input_bg}; color: {text}; border: 1px solid {border};"
+            " border-radius: 8px; padding: 10px; font-family: 'Cascadia Mono','Consolas','Courier New',monospace;"
+            f" font-size: 11px; selection-background-color: {accent}; selection-color: {btn_text}; }}"
+            "QScrollBar:vertical { background: transparent; width: 8px; margin: 0; }"
+            f"QScrollBar::handle:vertical {{ background: {_crash_rgba(dim, 110)}; border-radius: 4px; min-height: 26px; }}"
+            "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
+            "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }")
+        body.addWidget(self.trace_edit, 1)
+        files_title = QLabel(tr("crash_fatal_files"), self)
+        files_title.setStyleSheet(f"color: {text}; font-size: 12px; font-weight: 600; background: transparent;")
+        body.addWidget(files_title)
+        files_row = QHBoxLayout()
+        files_row.setSpacing(10)
+        cards = (
+            ("fa5s.file-alt", tr("crash_fatal_error_file"), self._crash_log),
+            ("fa5s.file-lines", tr("crash_fatal_log_file"), self._log_path),
+            ("fa5s.folder-open", tr("crash_fatal_data_dir"), self._data_dir),
+        )
+        for icon_name, title, path in cards:
+            card_btn = _CrashFileCard(icon_name, title, path, colors, self)
+            card_btn.clicked.connect(lambda checked=False, p=path: self._open_path(p))
+            files_row.addWidget(card_btn, 1)
+        body.addLayout(files_row)
+        actions = QHBoxLayout()
+        actions.setSpacing(10)
+        self.status_label = QLabel("", self)
+        self.status_label.setStyleSheet(f"color: {dim}; font-size: 10px; background: transparent;")
+        self.status_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        actions.addWidget(self.status_label, 1)
+        self.btn_safe_mode = QPushButton(tr("crash_fatal_safe_mode"), self)
+        self.btn_safe_mode.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_safe_mode.setIcon(app_icon("fa5s.shield-alt", color=btn_text))
+        self.btn_safe_mode.setToolTip(tr("crash_fatal_safe_mode_tip"))
+        self.btn_safe_mode.setDefault(True)
+        self.btn_safe_mode.setMinimumHeight(40)
+        self.btn_safe_mode.setStyleSheet(
+            f"QPushButton {{ background-color: {accent}; color: {btn_text}; border: none; border-radius: 8px;"
+            " padding: 0 18px; font-size: 13px; font-weight: 600; }"
+            f"QPushButton:hover {{ background-color: {hover}; }}"
+            f"QPushButton:pressed {{ background-color: {accent_dark}; }}")
+        self.btn_safe_mode.clicked.connect(self._on_safe_mode)
+        actions.addWidget(self.btn_safe_mode)
+        self.btn_restart = QPushButton(tr("crash_fatal_restart"), self)
+        self.btn_restart.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_restart.setIcon(app_icon("fa5s.redo", color=text))
+        self.btn_restart.setMinimumHeight(40)
+        self.btn_restart.setStyleSheet(
+            f"QPushButton {{ background-color: {panel}; color: {text}; border: 1px solid {border};"
+            " border-radius: 8px; padding: 0 16px; font-size: 12px; font-weight: 600; }"
+            f"QPushButton:hover {{ border-color: {accent}; background-color: {alternate}; }}"
+            "QPushButton:pressed { background-color: rgba(127,127,127,0.18); }")
+        self.btn_restart.clicked.connect(self._on_restart)
+        actions.addWidget(self.btn_restart)
+        self.btn_exit = QPushButton(tr("crash_fatal_exit"), self)
+        self.btn_exit.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_exit.setMinimumHeight(40)
+        self.btn_exit.setStyleSheet(
+            f"QPushButton {{ background-color: transparent; color: {dim}; border: 1px solid {border};"
+            " border-radius: 8px; padding: 0 16px; font-size: 12px; }"
+            f"QPushButton:hover {{ color: {text}; background-color: {panel}; }}")
+        self.btn_exit.clicked.connect(self.reject)
+        actions.addWidget(self.btn_exit)
+        body.addLayout(actions)
+        self._center_on_screen()
+
+    def _center_on_screen(self):
+        try:
+            screen = QApplication.primaryScreen()
+            if screen is None:
+                return
+            geo = screen.availableGeometry()
+            self.move(geo.center().x() - self.width() // 2, geo.center().y() - self.height() // 2)
+        except Exception:
+            pass
+
+    def _copy_details(self):
+        try:
+            QApplication.clipboard().setText(self._tb_text)
+            self.status_label.setText(tr("crash_fatal_copied"))
+        except Exception:
+            pass
+
+    def _open_path(self, path):
+        try:
+            target = os.path.abspath(str(path or ""))
+            if not target or not os.path.exists(target):
+                self.status_label.setText(tr("crash_fatal_open_failed").format(path=os.path.basename(target) or target))
+                return
+            if sys.platform == "win32":
+                os.startfile(target)
+            else:
+                from PyQt6.QtGui import QDesktopServices
+                QDesktopServices.openUrl(QUrl.fromLocalFile(target))
+        except Exception:
+            self.status_label.setText(tr("crash_fatal_open_failed").format(path=os.path.basename(str(path or "")) or str(path)))
+
+    def _on_safe_mode(self):
+        _crash_prepare_safe_mode()
+        self.status_label.setText(tr("crash_fatal_restarting"))
+        if _crash_spawn_app(["--safe-mode"]):
+            self.accept()
+        else:
+            self.status_label.setText(tr("crash_fatal_launch_failed"))
+
+    def _on_restart(self):
+        self.status_label.setText(tr("crash_fatal_restarting"))
+        if _crash_spawn_app(["--restarting"]):
+            self.accept()
+        else:
+            self.status_label.setText(tr("crash_fatal_launch_failed"))
+
+
+def _crash_prepare_safe_mode():
+    app = QApplication.instance()
+    if app is not None and hasattr(app, "save_config") and hasattr(app, "global_disable_all_plugins"):
+        try:
+            app.global_disable_all_plugins = True
+            app.save_config(force=True)
+        except Exception:
+            pass
+    try:
+        path = resource_path("data/countdown_config.json")
+        data = {}
+        if os.path.isfile(path):
+            with open(path, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
+        if not isinstance(data, dict):
+            data = {}
+        data["global_disable_all_plugins"] = True
+        folder = os.path.dirname(path)
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(data, handle, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+        return True
+    except Exception:
+        return False
+
+
+def _crash_spawn_app(extra_args=None):
+    try:
+        args = [str(item) for item in sys.argv[1:]]
+        if getattr(sys, "frozen", False):
+            cmd = [sys.executable] + args
+        else:
+            cmd = [sys.executable, os.path.abspath(sys.argv[0])] + args
+        for flag in (extra_args or []):
+            if flag not in cmd:
+                cmd.append(flag)
+        if "--safe-mode" in cmd and "--restarting" in cmd:
+            cmd = [item for item in cmd if item != "--restarting"]
+        subprocess.Popen(cmd, cwd=os.getcwd(), close_fds=True)
+        return True
+    except Exception:
+        return False
+
+
+def show_fatal_crash_window(tb_text, summary="", crash_path=""):
+    global _lang_data
+    if not _lang_data:
+        try:
+            with open(resource_path("data/languages.json"), "r", encoding="utf-8") as handle:
+                loaded = json.load(handle)
+            if isinstance(loaded, dict):
+                _lang_data = loaded
+        except Exception:
+            pass
+    app = QApplication.instance()
+    created = False
+    if app is None:
+        try:
+            app = QApplication(sys.argv[:1])
+            created = True
+        except Exception:
+            return
+    log_path = ""
+    try:
+        log_path = LOG_FILE
+    except Exception:
+        log_path = ""
+    if not log_path:
+        log_path = os.path.join(resource_path("data"), "LOG.txt")
+    if not crash_path:
+        crash_path = os.path.abspath("crash.log")
+    try:
+        dialog = CrashRecoveryWindow(tb_text, summary, crash_path, log_path, resource_path("data"))
+        dialog.exec()
+    except Exception:
+        try:
+            show_crash_dialog(tb_text)
+        except Exception:
+            pass
+    if created:
+        try:
+            app.quit()
+        except Exception:
+            pass
+
+
 if __name__ == "__main__":
     import sys
     if _PLUGIN_HOST_FLAG in sys.argv:
@@ -65565,7 +67765,9 @@ if __name__ == "__main__":
         except Exception:
             pass
     if (_already_running and "--preview-guide" not in sys.argv
-            and "--demo-onboarding" not in sys.argv):
+            and "--demo-onboarding" not in sys.argv
+            and "--safe-mode" not in sys.argv
+            and "--restarting" not in sys.argv):
         _pre_app = QApplication(sys.argv)
         _reply = QMessageBox.question(
             None,
@@ -65596,4 +67798,8 @@ if __name__ == "__main__":
     QPixmapCache.setCacheLimit(65536)
     if "--preview-guide" in sys.argv:
         QTimer.singleShot(1400, app.start_guide_demo)
-    sys.exit(app.exec())
+    _APP_EVENT_LOOP_ACTIVE = True
+    try:
+        sys.exit(app.exec())
+    finally:
+        _APP_EVENT_LOOP_ACTIVE = False
